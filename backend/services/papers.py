@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from backend.runtime import ApplicationRuntime
@@ -60,7 +61,7 @@ async def lookup_paper_partition(
         path = runtime.resolve_stored_path(file_path)
         if not path or not path.exists():
             raise RuntimeError("没有期刊名，且原 PDF 文件不存在或已移动，无法提取期刊名")
-        first_page_text = runtime.extract_first_page_text(path)
+        first_page_text = await asyncio.to_thread(runtime.extract_first_page_text, path)
         if not first_page_text:
             raise RuntimeError("没有期刊名，且 PDF 首页未提取到可用文本")
         ai_data = await runtime.call_configured_ai(runtime.build_journal_prompt(file_name, first_page_text), model_selection)
@@ -148,7 +149,7 @@ async def process_paper(runtime: ApplicationRuntime, paper_id: str, rename_after
         path = runtime.resolve_stored_path(paper["file_path"])
         if not path or not path.exists():
             raise RuntimeError("原 PDF 文件不存在或已移动")
-        first_page_text = runtime.extract_first_page_text(path)
+        first_page_text = await asyncio.to_thread(runtime.extract_first_page_text, path)
         if not first_page_text:
             raise RuntimeError("PDF 首页未提取到可用文本，可能是扫描版或首页为空")
         with runtime.connect() as conn:

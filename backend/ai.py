@@ -1,12 +1,54 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import sqlite3
 from typing import Any
+from weakref import WeakKeyDictionary
 
 import httpx
 
 from backend.redaction import redact_sensitive_text
+
+_REAL_ASYNC_CLIENT = httpx.AsyncClient
+_LOOP_CLIENTS: WeakKeyDictionary[asyncio.AbstractEventLoop, httpx.AsyncClient] = WeakKeyDictionary()
+_TRANSIENT_STATUS_CODES = {429, 502, 503, 504}
+_RETRY_DELAYS = (0.5, 1.2)
+
+
+async def close_ai_clients() -> None:
+    clients = list(_LOOP_CLIENTS.values())
+    _LOOP_CLIENTS.clear()
+    for client in clients:
+        try:
+            await client.aclose()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+async def _post_chat_completions(
+    client: httpx.AsyncClient,
+    url: str,
+    headers: dict[str, str],
+    payload: dict[str, Any],
+) -> httpx.Response:
+    for attempt in range(len(_RETRY_DELAYS) + 1):
+        try:
+            response = await client.post(url, headers=headers, json=payload)
+        except httpx.TransportError:
+            if attempt >= len(_RETRY_DELAYS):
+                raise
+            await asyncio.sleep(_RETRY_DELAYS[attempt])
+            continue
+        if response.status_code in {400, 422} and "response_format" in payload:
+            fallback_payload = dict(payload)
+            fallback_payload.pop("response_format", None)
+            response = await client.post(url, headers=headers, json=fallback_payload)
+        if response.status_code in _TRANSIENT_STATUS_CODES and attempt < len(_RETRY_DELAYS):
+            await asyncio.sleep(_RETRY_DELAYS[attempt])
+            continue
+        return response
+    raise RuntimeError("AI 请求重试次数耗尽")
 
 
 class AIResponseError(RuntimeError):
@@ -122,31 +164,29 @@ async def call_ai(config: dict[str, str], messages: list[dict[str, str]]) -> dic
     if not config.get("base_url") or not config.get("api_key") or not config.get("model"):
         raise RuntimeError("AI API 未配置")
     base_url = config["base_url"].rstrip("/")
+    url = f"{base_url}/chat/completions"
+    headers = {"Authorization": f"Bearer {config['api_key']}"}
     payload = {
         "model": config["model"],
         "messages": messages,
         "temperature": 0.1,
         "response_format": {"type": "json_object"},
     }
-    async with httpx.AsyncClient(timeout=60) as client:
-        response = await client.post(
-            f"{base_url}/chat/completions",
-            headers={"Authorization": f"Bearer {config['api_key']}"},
-            json=payload,
-        )
-        if response.status_code in {400, 422}:
-            fallback_payload = dict(payload)
-            fallback_payload.pop("response_format", None)
-            response = await client.post(
-                f"{base_url}/chat/completions",
-                headers={"Authorization": f"Bearer {config['api_key']}"},
-                json=fallback_payload,
-            )
-        response.raise_for_status()
-        try:
-            data = response.json()
-        except json.JSONDecodeError as exc:
-            raise AIResponseError(f"AI 上游响应不是合法 JSON：{exc.msg}") from exc
+    if httpx.AsyncClient is _REAL_ASYNC_CLIENT:
+        loop = asyncio.get_running_loop()
+        client = _LOOP_CLIENTS.get(loop)
+        if client is None or client.is_closed:
+            client = httpx.AsyncClient(timeout=60)
+            _LOOP_CLIENTS[loop] = client
+        response = await _post_chat_completions(client, url, headers, payload)
+    else:
+        async with httpx.AsyncClient(timeout=60) as client:
+            response = await _post_chat_completions(client, url, headers, payload)
+    response.raise_for_status()
+    try:
+        data = response.json()
+    except json.JSONDecodeError as exc:
+        raise AIResponseError(f"AI 上游响应不是合法 JSON：{exc.msg}") from exc
     try:
         content = data["choices"][0]["message"]["content"]
     except (KeyError, IndexError, TypeError) as exc:

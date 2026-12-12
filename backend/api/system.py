@@ -5,6 +5,8 @@ from typing import Any
 from fastapi import APIRouter, FastAPI
 
 from backend.runtime import ApplicationRuntime
+from backend.text_utils import extract_publication_year
+
 
 def register(app: FastAPI, runtime: ApplicationRuntime) -> None:
     router = APIRouter()
@@ -12,6 +14,27 @@ def register(app: FastAPI, runtime: ApplicationRuntime) -> None:
     @router.get("/api/health")
     def health_check() -> dict[str, str]:
         return {"status": "ok"}
+
+    @router.get("/api/papers/status")
+    def get_papers_status(ids: list[str] = runtime.Query(default_factory=list)) -> list[dict[str, str]]:
+        target_ids = runtime.normalize_tag_ids(ids)
+        with runtime.connect() as conn:
+            if target_ids:
+                placeholders = ",".join("?" for _ in target_ids)
+                rows = conn.execute(
+                    f"SELECT id, status, updated_at FROM papers WHERE id IN ({placeholders})",
+                    target_ids,
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT id, status, updated_at FROM papers").fetchall()
+        return [
+            {
+                "id": str(row["id"]),
+                "status": str(row["status"]),
+                "updated_at": str(row["updated_at"]),
+            }
+            for row in rows
+        ]
 
     @router.get("/api/state")
     def get_state(
@@ -83,35 +106,34 @@ def register(app: FastAPI, runtime: ApplicationRuntime) -> None:
                     key=lambda row: (extract_publication_year(row["publication_date"]) or "9999", row["imported_at"]),
                 )
             papers = runtime.rows_to_papers(rows, conn)
-            pending_suggestions = conn.execute(
-                """SELECT
-                     (SELECT COUNT(*) FROM tag_suggestions WHERE status = 'pending') +
-                     (SELECT COUNT(*) FROM paper_partition_suggestions WHERE status = 'pending')
-                   AS count"""
-            ).fetchone()["count"]
+            counts_row = conn.execute(
+                """
+                SELECT
+                  COUNT(*) AS all_count,
+                  SUM(
+                    CASE WHEN NOT EXISTS (
+                      SELECT 1 FROM paper_tags pt
+                      JOIN tags t ON t.id = pt.tag_id
+                      WHERE pt.paper_id = p.id AND t.kind = 'topic'
+                    ) THEN 1 ELSE 0 END
+                  ) AS unclassified_count,
+                  SUM(CASE WHEN p.status IN ('ai_failed', 'needs_config') THEN 1 ELSE 0 END) AS failed_count,
+                  (SELECT COUNT(*) FROM tag_suggestions WHERE status = 'pending') +
+                  (SELECT COUNT(*) FROM paper_partition_suggestions WHERE status = 'pending') AS pending_suggestions
+                FROM papers p
+                """
+            ).fetchone()
             return {
                 "papers": papers,
                 "tags": tags,
                 "config": runtime.read_model_config_public(mask_key=True),
                 "library": runtime.library_status(),
                 "counts": {
-                    "all": conn.execute("SELECT COUNT(*) AS count FROM papers").fetchone()["count"],
-                    "unclassified": conn.execute(
-                        """
-                        SELECT COUNT(*) AS count FROM papers p
-                        WHERE NOT EXISTS (
-                          SELECT 1 FROM paper_tags pt
-                          JOIN tags t ON t.id = pt.tag_id
-                          WHERE pt.paper_id = p.id AND t.kind = 'topic'
-                        )
-                        """
-                    ).fetchone()["count"],
-                    "failed": conn.execute(
-                        "SELECT COUNT(*) AS count FROM papers WHERE status IN ('ai_failed', 'needs_config')"
-                    ).fetchone()["count"],
-                    "pending_suggestions": pending_suggestions,
+                    "all": int(counts_row["all_count"] or 0),
+                    "unclassified": int(counts_row["unclassified_count"] or 0),
+                    "failed": int(counts_row["failed_count"] or 0),
+                    "pending_suggestions": int(counts_row["pending_suggestions"] or 0),
                 },
             }
-
 
     app.include_router(router)

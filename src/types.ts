@@ -115,7 +115,20 @@ export type Toast = {
   type: "info" | "success" | "error";
 };
 
-export type SettingsTab = "model_configs" | "tags" | "library" | "partitions" | "pdf_viewer";
+export type SettingsTab = "general" | "model_configs" | "tags" | "partitions" | "pdf_viewer" | "library";
+
+export type UserPreferences = {
+  defaultSort: SortMode;
+  defaultShowTitleTranslation: boolean;
+  compactListDensity: boolean;
+  confirmBeforeDiscardDraft: boolean;
+};
+
+export type PaperStatusSummary = {
+  id: string;
+  status: string;
+  updated_at: string;
+};
 
 export type PartitionBatchScope = "all" | "unchecked";
 

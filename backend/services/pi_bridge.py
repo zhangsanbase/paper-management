@@ -4,7 +4,9 @@ import asyncio
 import json
 import os
 import shutil
+import subprocess
 import sys
+import time
 import uuid
 from collections.abc import Awaitable
 from pathlib import Path
@@ -12,6 +14,22 @@ from typing import Any
 
 
 MINIMUM_NODE_VERSION = (22, 19, 0)
+_NODE_VERSION_CACHE_TTL_SECONDS = 60.0
+_NODE_VERSION_CACHE: dict[str, tuple[float, tuple[int, ...], str]] = {}
+
+
+def _detect_node_version(executable: str) -> tuple[tuple[int, ...], str]:
+    now = time.monotonic()
+    cached = _NODE_VERSION_CACHE.get(executable)
+    if cached and (now - cached[0]) < _NODE_VERSION_CACHE_TTL_SECONDS:
+        return cached[1], cached[2]
+    result = subprocess.run(
+        [executable, "--version"], capture_output=True, text=True, timeout=3, check=True,
+    )
+    raw_version = result.stdout.strip().removeprefix("v")
+    version = tuple(int(part) for part in raw_version.split(".")[:3])
+    _NODE_VERSION_CACHE[executable] = (now, version, raw_version)
+    return version, raw_version
 
 
 def runtime_status(bridge_root: Path) -> dict[str, Any]:
@@ -25,12 +43,8 @@ def runtime_status(bridge_root: Path) -> dict[str, Any]:
             "message": "订阅接入需要安装 Node.js 22.19.0 或更新版本。",
         }
     try:
-        result = __import__("subprocess").run(
-            [executable, "--version"], capture_output=True, text=True, timeout=3, check=True,
-        )
-        raw_version = result.stdout.strip().removeprefix("v")
-        version = tuple(int(part) for part in raw_version.split(".")[:3])
-    except (OSError, ValueError, TimeoutError, __import__("subprocess").SubprocessError):
+        version, raw_version = _detect_node_version(executable)
+    except (OSError, ValueError, TimeoutError, subprocess.SubprocessError):
         return {
             "available": False,
             "node_available": False,
@@ -111,7 +125,7 @@ class PIModelBridge:
                 raise RuntimeError(status["message"])
             creation_options: dict[str, Any] = {}
             if os.name == "nt":
-                creation_options["creationflags"] = __import__("subprocess").CREATE_NO_WINDOW
+                creation_options["creationflags"] = subprocess.CREATE_NO_WINDOW
             self.process = await asyncio.create_subprocess_exec(
                 shutil.which("node"),
                 str(self.script_path),

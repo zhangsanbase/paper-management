@@ -105,6 +105,16 @@ cd paper-management
 
 ### 2. 启动
 
+#### 方式零：双击一键安装并启动（Windows 最省心）
+
+在解压后的项目根目录直接双击 **`一键安装并启动.bat`**：
+
+- 自动检测本机 Python 3.10+ 并准备 `.venv` 依赖（默认 PyPI 超时时自动回退国内镜像源；可通过环境变量 `PAPER_MANAGER_PIP_INDEX` 指定镜像）。
+- 自动在桌面和项目目录生成「科研文献管理器」快捷方式，并拉起托盘与浏览器界面。
+- 需要停止后台服务时可双击 **`停止服务.bat`**，或在托盘图标右键菜单中选择停止。
+
+> 如需导出一个**干净、不含本机文献与密钥**的发布压缩包分享给他人，可在 PowerShell 运行 `powershell -ExecutionPolicy Bypass -File .\scripts\export_release.ps1`，产物会生成在 `backups/` 目录中。
+
 #### 方式一：桌面快捷方式 + 托盘（Windows，推荐）
 
 ```powershell

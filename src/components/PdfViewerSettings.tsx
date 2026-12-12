@@ -66,55 +66,91 @@ export function PdfViewerSettings({ onNotice }: Props) {
 
   if (!settings) {
     return (
-      <div className="pdf-viewer-settings">
-        <h3>PDF 阅读器</h3>
-        <p className="muted">{error ?? "正在读取设置…"}</p>
+      <div className="apple-settings-groups">
+        <div className="apple-group">
+          <div className="apple-group-card">
+            <div className="apple-setting-row">
+              <p className="muted">{error ?? "正在读取设置…"}</p>
+            </div>
+          </div>
+        </div>
       </div>
     );
   }
 
   return (
-    <div className="pdf-viewer-settings">
-      <h3>PDF 阅读器</h3>
-      <p className="muted">此设置用于主文献和 PDF 补充文件；其他补充文件仍由系统决定打开软件。</p>
-      <fieldset className="pdf-viewer-options" disabled={busy}>
-        <legend>打开方式</legend>
-        <label>
-          <input
-            type="radio"
-            name="pdf-viewer-mode"
-            checked={settings.mode === "system"}
-            onChange={() => { if (settings.mode !== "system") void save("system"); }}
-          />
-          <span>系统默认程序</span>
-        </label>
-        <label>
-          <input
-            type="radio"
-            name="pdf-viewer-mode"
-            checked={settings.mode === "custom"}
-            disabled={!settings.supported}
-            onChange={() => {
-              if (settings.mode === "custom") return;
-              if (settings.selected_available) void save("custom");
-              else void chooseProgram();
-            }}
-          />
-          <span>自选程序</span>
-        </label>
-      </fieldset>
-      <label className="pdf-viewer-path">
-        已选程序
-        <input value={settings.executable_path ?? "尚未选择"} title={settings.executable_path ?? ""} readOnly />
-      </label>
-      <div className="pdf-viewer-actions">
-        <button type="button" className="ghost-button" onClick={() => void chooseProgram()} disabled={!settings.supported || busy}>
-          {busy ? <Loader2 size={17} className="spin" /> : <FolderOpen size={17} />}
-          {settings.executable_path ? "更换程序" : "选择程序"}
-        </button>
+    <div className="apple-settings-groups pdf-viewer-settings">
+      <div className="apple-group">
+        <div className="apple-group-title">打开方式</div>
+        <div className="apple-group-card">
+          <label className="apple-setting-row interactive">
+            <div className="apple-setting-copy">
+              <strong>系统默认程序</strong>
+              <span>交由操作系统当前关联的默认应用打开主 PDF 与 PDF 补充文件。</span>
+            </div>
+            <input
+              type="radio"
+              name="pdf-viewer-mode"
+              className="apple-radio"
+              disabled={busy}
+              checked={settings.mode === "system"}
+              onChange={() => { if (settings.mode !== "system") void save("system"); }}
+            />
+          </label>
+          <label className={`apple-setting-row interactive${!settings.supported ? " disabled" : ""}`}>
+            <div className="apple-setting-copy">
+              <strong>自选程序</strong>
+              <span>
+                {settings.supported
+                  ? "指定一个可接收 PDF 文件路径作为启动参数的本机可执行程序（.exe）。"
+                  : "自选程序目前仅支持 Windows。"}
+              </span>
+            </div>
+            <input
+              type="radio"
+              name="pdf-viewer-mode"
+              className="apple-radio"
+              checked={settings.mode === "custom"}
+              disabled={busy || !settings.supported}
+              onChange={() => {
+                if (settings.mode === "custom") return;
+                if (settings.selected_available) void save("custom");
+                else void chooseProgram();
+              }}
+            />
+          </label>
+        </div>
       </div>
-      <p className="help-text settings-field-help">当前实际使用：{settings.effective_mode === "custom" ? "自选程序" : "系统默认程序"}。自选程序需能接收 PDF 文件路径作为启动参数。</p>
-      {!settings.supported && <p className="help-text settings-field-help">自选程序目前仅支持 Windows。</p>}
+
+      <div className="apple-group">
+        <div className="apple-group-title">自定义阅读器路径</div>
+        <div className="apple-group-card">
+          <div className="apple-setting-row vertical">
+            <div className="apple-setting-copy">
+              <strong>已选程序</strong>
+              <span>当前实际生效：{settings.effective_mode === "custom" ? "自选程序" : "系统默认程序"}。其他非 PDF 补充文件仍由系统默认打开。</span>
+            </div>
+            <div className="apple-path-action-row">
+              <input
+                className="apple-path-input"
+                value={settings.executable_path ?? "尚未选择"}
+                title={settings.executable_path ?? ""}
+                readOnly
+              />
+              <button
+                type="button"
+                className="ghost-button"
+                onClick={() => void chooseProgram()}
+                disabled={!settings.supported || busy}
+              >
+                {busy ? <Loader2 size={15} className="spin" /> : <FolderOpen size={15} />}
+                {settings.executable_path ? "更换程序" : "选择程序"}
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
       {settings.warning && <p className="settings-inline-status error" role="status">{settings.warning}</p>}
       {error && <p className="settings-inline-status error" role="alert">{error}</p>}
     </div>

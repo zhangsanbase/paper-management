@@ -103,6 +103,12 @@ CREATE TABLE IF NOT EXISTS app_meta (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_papers_imported_at ON papers(imported_at);
+CREATE INDEX IF NOT EXISTS idx_papers_status ON papers(status);
+CREATE INDEX IF NOT EXISTS idx_papers_partition_checked_at ON papers(partition_checked_at);
+CREATE INDEX IF NOT EXISTS idx_paper_tags_tag_id ON paper_tags(tag_id);
+CREATE INDEX IF NOT EXISTS idx_tag_suggestions_paper_status ON tag_suggestions(paper_id, status);
+CREATE INDEX IF NOT EXISTS idx_partition_suggestions_paper_status ON paper_partition_suggestions(paper_id, status);
 """
 
 
@@ -112,10 +118,29 @@ def now_iso() -> str:
 
 def connect(data_dir: Path, db_path: Path) -> sqlite3.Connection:
     data_dir.mkdir(exist_ok=True)
-    conn = sqlite3.connect(db_path, check_same_thread=False)
+    conn = sqlite3.connect(db_path, timeout=30.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA busy_timeout = 5000")
     return conn
+
+
+def recount_tag_usage(conn: sqlite3.Connection, tag_ids: list[str] | set[str] | None = None) -> None:
+    if tag_ids is None:
+        conn.execute("UPDATE tags SET use_count = (SELECT COUNT(*) FROM paper_tags WHERE tag_id = tags.id)")
+        return
+    ids = [str(tag_id) for tag_id in tag_ids if tag_id]
+    if not ids:
+        return
+    placeholders = ",".join("?" for _ in ids)
+    conn.execute(
+        f"""
+        UPDATE tags
+        SET use_count = (SELECT COUNT(*) FROM paper_tags WHERE tag_id = tags.id)
+        WHERE id IN ({placeholders})
+        """,
+        ids,
+    )
 
 
 def loads_json(value: str | None, fallback: Any) -> Any:
@@ -182,6 +207,20 @@ def migrate_schema(
         )
     for row in conn.execute("SELECT id, publication_date FROM papers").fetchall():
         sync_year_tag(conn, str(row["id"]), row["publication_date"])
+    existing_tables = {
+        str(row["name"])
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+    }
+    for table_name, index_sql in (
+        ("papers", "CREATE INDEX IF NOT EXISTS idx_papers_imported_at ON papers(imported_at)"),
+        ("papers", "CREATE INDEX IF NOT EXISTS idx_papers_status ON papers(status)"),
+        ("papers", "CREATE INDEX IF NOT EXISTS idx_papers_partition_checked_at ON papers(partition_checked_at)"),
+        ("paper_tags", "CREATE INDEX IF NOT EXISTS idx_paper_tags_tag_id ON paper_tags(tag_id)"),
+        ("tag_suggestions", "CREATE INDEX IF NOT EXISTS idx_tag_suggestions_paper_status ON tag_suggestions(paper_id, status)"),
+        ("paper_partition_suggestions", "CREATE INDEX IF NOT EXISTS idx_partition_suggestions_paper_status ON paper_partition_suggestions(paper_id, status)"),
+    ):
+        if table_name in existing_tables:
+            conn.execute(index_sql)
 
 
 def row_to_tag(row: sqlite3.Row) -> dict[str, Any]:

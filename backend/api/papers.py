@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import Any
 
@@ -9,12 +10,14 @@ from backend.models import AssignTagsRequest, JournalLookupRequest, PaperUpdate
 from backend.runtime import ApplicationRuntime
 from backend.services import pdf_viewer
 
+
 def register(app: FastAPI, runtime: ApplicationRuntime) -> None:
     router = APIRouter()
 
     @router.post("/api/papers/select")
     async def select_papers(background_tasks: BackgroundTasks) -> dict[str, Any]:
-        files = [file for file in runtime.choose_pdf_files() if file.lower().endswith(".pdf")]
+        selected = await asyncio.to_thread(runtime.choose_pdf_files)
+        files = [file for file in selected if file.lower().endswith(".pdf")]
         added: list[str] = []
         skipped: list[str] = []
         for file in files:
@@ -94,7 +97,10 @@ def register(app: FastAPI, runtime: ApplicationRuntime) -> None:
         path = runtime.resolve_stored_path(paper["file_path"])
         if not path or not path.exists():
             raise runtime.HTTPException(status_code=404, detail="原 PDF 文件不存在或已移动")
-        first_page_text = runtime.extract_first_page_text(path)
+        try:
+            first_page_text = await asyncio.to_thread(runtime.extract_first_page_text, path)
+        except Exception as exc:  # noqa: BLE001
+            raise runtime.HTTPException(status_code=500, detail=str(exc)) from exc
         if not first_page_text:
             raise runtime.HTTPException(status_code=400, detail="PDF 首页未提取到可用文本，无法生成摘要")
         try:
@@ -153,6 +159,17 @@ def register(app: FastAPI, runtime: ApplicationRuntime) -> None:
     @router.post("/api/papers/{paper_id}/tags")
     def set_paper_tags(paper_id: str, payload: AssignTagsRequest) -> dict[str, Any]:
         with runtime.connect() as conn:
+            old_topic_ids = [
+                str(tag_row["tag_id"])
+                for tag_row in conn.execute(
+                    """
+                    SELECT pt.tag_id FROM paper_tags pt
+                    JOIN tags t ON t.id = pt.tag_id
+                    WHERE pt.paper_id = ? AND t.kind = 'topic'
+                    """,
+                    (paper_id,),
+                ).fetchall()
+            ]
             conn.execute(
                 """
                 DELETE FROM paper_tags
@@ -162,6 +179,7 @@ def register(app: FastAPI, runtime: ApplicationRuntime) -> None:
                 (paper_id,),
             )
             runtime.assign_tags(conn, paper_id, payload.tag_ids[:5])
+            runtime.recount_tag_usage(conn, old_topic_ids)
             row = conn.execute("SELECT * FROM papers WHERE id = ?", (paper_id,)).fetchone()
             if not row:
                 raise runtime.HTTPException(status_code=404, detail="文献不存在")
@@ -241,8 +259,12 @@ def register(app: FastAPI, runtime: ApplicationRuntime) -> None:
                             ),
                         ) from exc
                     moved_files.append(str(path))
+            affected_tag_ids = [
+                str(tag_row["tag_id"])
+                for tag_row in conn.execute("SELECT tag_id FROM paper_tags WHERE paper_id = ?", (paper_id,)).fetchall()
+            ]
             conn.execute("DELETE FROM papers WHERE id = ?", (paper_id,))
-            conn.execute("UPDATE tags SET use_count = (SELECT COUNT(*) FROM paper_tags WHERE tag_id = tags.id)")
+            runtime.recount_tag_usage(conn, affected_tag_ids)
         return {
             "status": "removed",
             "file_path": file_path,
@@ -280,12 +302,13 @@ def register(app: FastAPI, runtime: ApplicationRuntime) -> None:
         return {"status": "opened", "message": "已打开 PDF 所在文件夹。"}
 
     @router.post("/api/papers/{paper_id}/relink-file")
-    def relink_paper_file(paper_id: str) -> Any:
+    async def relink_paper_file(paper_id: str) -> Any:
         with runtime.connect() as conn:
             row = conn.execute("SELECT * FROM papers WHERE id = ?", (paper_id,)).fetchone()
         if not row:
             raise runtime.HTTPException(status_code=404, detail="文献不存在")
-        files = [file for file in runtime.choose_pdf_files() if file.lower().endswith(".pdf")]
+        selected = await asyncio.to_thread(runtime.choose_pdf_files)
+        files = [file for file in selected if file.lower().endswith(".pdf")]
         if not files:
             raise runtime.HTTPException(status_code=400, detail="未选择 PDF 文件")
         path = runtime.Path(files[0]).resolve()
@@ -317,12 +340,12 @@ def register(app: FastAPI, runtime: ApplicationRuntime) -> None:
             return runtime.row_to_paper(updated, conn)
 
     @router.post("/api/papers/{paper_id}/attachments/select")
-    def select_paper_attachments(paper_id: str) -> Any:
+    async def select_paper_attachments(paper_id: str) -> Any:
         with runtime.connect() as conn:
             paper = conn.execute("SELECT * FROM papers WHERE id = ?", (paper_id,)).fetchone()
             if not paper:
                 raise runtime.HTTPException(status_code=404, detail="文献不存在")
-        files = runtime.choose_attachment_files()
+        files = await asyncio.to_thread(runtime.choose_attachment_files)
         if not files:
             raise runtime.HTTPException(status_code=400, detail="未选择补充文件")
         with runtime.connect() as conn:
@@ -403,6 +426,5 @@ def register(app: FastAPI, runtime: ApplicationRuntime) -> None:
             raise runtime.HTTPException(status_code=404, detail="补充文件不存在或已移动")
         runtime.open_local_folder_for_file(path)
         return {"status": "opened", "message": "已打开补充文件所在文件夹。"}
-
 
     app.include_router(router)

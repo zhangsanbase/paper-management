@@ -12,6 +12,12 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parent
+MINIMUM_PYTHON_VERSION = (3, 10)
+PIP_INDEX_ENV = "PAPER_MANAGER_PIP_INDEX"
+PIP_FALLBACK_MIRRORS = (
+    "https://pypi.tuna.tsinghua.edu.cn/simple",
+    "https://mirrors.aliyun.com/pypi/simple/",
+)
 
 # 参与前端构建哈希的输入。判断"dist 是否过期"看的是这些文件的内容，
 # 不是修改时间：git clone / checkout 会把所有文件的 mtime 统一成检出时间，
@@ -153,7 +159,39 @@ def _ensure_model_bridge_dependencies(root: Path, *, quiet: bool) -> None:
             print(f"Subscription login is unavailable: {exc}", flush=True)
 
 
+def _install_python_dependencies(
+    venv_python: Path,
+    requirements: Path,
+    *,
+    root: Path,
+    quiet: bool,
+) -> None:
+    custom_index = os.environ.get(PIP_INDEX_ENV, "").strip()
+    base_cmd = [str(venv_python), "-m", "pip", "install", "-r", str(requirements)]
+    if custom_index:
+        _run_checked([*base_cmd, "-i", custom_index], root=root, quiet=quiet)
+        return
+    try:
+        _run_checked(base_cmd, root=root, quiet=quiet)
+        return
+    except RuntimeError as first_error:
+        last_error = first_error
+        for mirror in PIP_FALLBACK_MIRRORS:
+            if not quiet:
+                print(f"默认 PyPI 安装失败，尝试使用镜像源：{mirror}", flush=True)
+            try:
+                _run_checked([*base_cmd, "-i", mirror], root=root, quiet=quiet)
+                return
+            except RuntimeError as mirror_error:
+                last_error = mirror_error
+        raise last_error
+
+
 def ensure_environment(root: Path = ROOT, *, quiet: bool = False) -> None:
+    if sys.version_info < MINIMUM_PYTHON_VERSION:
+        raise RuntimeError(
+            f"需要 Python 3.10 及以上版本，当前为 {sys.version_info.major}.{sys.version_info.minor}。"
+        )
     root = root.resolve()
     venv_dir = root / ".venv"
     venv_python = venv_dir / "Scripts" / "python.exe"
@@ -171,11 +209,7 @@ def ensure_environment(root: Path = ROOT, *, quiet: bool = False) -> None:
     if needs_install:
         if not quiet:
             print("Installing Python dependencies...", flush=True)
-        _run_checked(
-            [str(venv_python), "-m", "pip", "install", "-r", str(requirements)],
-            root=root,
-            quiet=quiet,
-        )
+        _install_python_dependencies(venv_python, requirements, root=root, quiet=quiet)
         marker_path.touch()
 
     _ensure_model_bridge_dependencies(root, quiet=quiet)

@@ -1,42 +1,42 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import {
-  FilePlus2,
-  FolderOpen,
-  Loader2,
-  RefreshCw,
-  Save,
-  Search,
-  Settings,
-  Tag,
-  Trash2,
-  X
-} from "lucide-react";
+import { FilePlus2, Loader2, RefreshCw, Settings } from "lucide-react";
 import "./styles.css";
 import type {
   AddTagDialog,
   AppState,
   ConflictResolveResult,
   FileConflict,
+  ModelConfigState,
   Paper,
   PaperAttachment,
   PaperContextMenu,
+  PaperStatusSummary,
   PartitionBatchScope,
   PartitionBatchStatus,
   PartitionSuggestion,
-  ModelConfigState,
   RemovePaperDialog,
   SettingsTab,
   SortMode,
   TagItem,
   TagSuggestion,
-  Toast
+  Toast,
+  UserPreferences
 } from "./types";
 import { api, isFileConflict } from "./api/client";
-import { splitTextList, tagMatchesQuery } from "./utils";
+import {
+  isPaperDraftEqual,
+  loadPreferences,
+  paperSearchHaystack,
+  savePreferences,
+  splitTextList,
+  tagMatchesQuery
+} from "./utils";
 import { DetailActionRail, DetailPane } from "./components/PaperDetails";
-import { PdfViewerSettings } from "./components/PdfViewerSettings";
-import { ModelConfigSettings } from "./components/ModelConfigSettings";
+import { Sidebar } from "./components/Sidebar";
+import { PaperList } from "./components/PaperList";
+import { SettingsModal } from "./components/SettingsModal";
+import { Dialogs } from "./components/Dialogs";
 
 type ErrorBoundaryState = {
   error: Error | null;
@@ -67,7 +67,7 @@ class ErrorBoundary extends React.Component<{ children: React.ReactNode }, Error
             <p>前端组件渲染时遇到异常。请刷新页面；如果仍然出现，把下面这行错误发给我即可。</p>
             <code>{this.state.error.message}</code>
             <button className="primary-button" onClick={() => window.location.reload()}>
-              <RefreshCw size={18} />
+              <RefreshCw size={16} />
               刷新页面
             </button>
           </div>
@@ -78,54 +78,56 @@ class ErrorBoundary extends React.Component<{ children: React.ReactNode }, Error
   }
 }
 
-function statusText(status: string): string {
-  const map: Record<string, string> = {
-    pending: "等待处理",
-    processing: "处理中",
-    ready: "已完成",
-    needs_config: "待配置",
-    ai_failed: "提取失败"
-  };
-  return map[status] ?? status;
-}
-
 function isPaper(value: ConflictResolveResult): value is Paper {
   return typeof value === "object" && value !== null && "id" in value && "file_path" in value;
 }
 
-function compact(values: string[], fallback = "未识别"): string {
-  const text = values.filter(Boolean).join("；");
-  return text || fallback;
-}
-
-function aliasSummary(tag: TagItem): string {
-  return tag.aliases.filter((alias) => alias.trim() && alias.trim() !== tag.name).join("；");
+function mergeServerMetaIntoDraft(draft: Paper, serverPaper: Paper): Paper {
+  return {
+    ...draft,
+    file_path: serverPaper.file_path,
+    file_name: serverPaper.file_name,
+    file_size: serverPaper.file_size,
+    modified_at: serverPaper.modified_at,
+    cas_partition_2025: serverPaper.cas_partition_2025,
+    cas_top_2025: serverPaper.cas_top_2025,
+    newcomer_partitions_2026: serverPaper.newcomer_partitions_2026,
+    partition_checked_at: serverPaper.partition_checked_at,
+    status: serverPaper.status,
+    error: serverPaper.error,
+    metadata_confidence: serverPaper.metadata_confidence,
+    tags_confidence: serverPaper.tags_confidence,
+    updated_at: serverPaper.updated_at,
+    tags: serverPaper.tags,
+    tag_suggestions: serverPaper.tag_suggestions,
+    partition_suggestions: serverPaper.partition_suggestions,
+    confirmed_partition_labels: serverPaper.confirmed_partition_labels,
+    attachments: serverPaper.attachments,
+    exists: serverPaper.exists
+  };
 }
 
 function App() {
+  const [preferences, setPreferences] = useState<UserPreferences>(() => loadPreferences());
   const [state, setState] = useState<AppState>(emptyState);
   const [activeTag, setActiveTag] = useState<string>("");
   const [selectedTagIds, setSelectedTagIds] = useState<string[]>([]);
-  const [sortOrder, setSortOrder] = useState<SortMode>("imported_desc");
+  const [sortOrder, setSortOrder] = useState<SortMode>(() => loadPreferences().defaultSort);
   const [query, setQuery] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [draftPaper, setDraftPaper] = useState<Paper | null>(null);
   const [busy, setBusy] = useState(false);
   const [toast, setToast] = useState<Toast | null>(null);
   const [showConfig, setShowConfig] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("model_configs");
-  const [config, setConfig] = useState<ModelConfigState>(emptyState.config);
   const [savedConfig, setSavedConfig] = useState<ModelConfigState>(emptyState.config);
   const configInitialized = useRef(false);
-  const [newTagName, setNewTagName] = useState("");
-  const [newTagAliases, setNewTagAliases] = useState("");
   const [topicTagQuery, setTopicTagQuery] = useState("");
-  const [settingsTagQuery, setSettingsTagQuery] = useState("");
-  const [editingTag, setEditingTag] = useState<TagItem | null>(null);
-  const [tagDraft, setTagDraft] = useState({ name: "", aliases: "", description: "" });
   const [aiBusy, setAiBusy] = useState<string | null>(null);
   const [partitionBatchStatus, setPartitionBatchStatus] = useState<PartitionBatchStatus | null>(null);
   const [partitionBatchScope, setPartitionBatchScope] = useState<PartitionBatchScope>("all");
-  const [showTitleTranslation, setShowTitleTranslation] = useState(true);
+  const [libraryMigrating, setLibraryMigrating] = useState(false);
+  const [showTitleTranslation, setShowTitleTranslation] = useState(() => loadPreferences().defaultShowTitleTranslation);
   const [recentTagPick, setRecentTagPick] = useState<{ paperId: string; tagId: string; mode: "select" | "unselect" } | null>(null);
   const [paperContextMenu, setPaperContextMenu] = useState<PaperContextMenu | null>(null);
   const [addTagDialog, setAddTagDialog] = useState<AddTagDialog | null>(null);
@@ -140,35 +142,50 @@ function App() {
     [selectedId, state.papers]
   );
 
+  const isPaperDirty = useMemo(
+    () => Boolean(draftPaper && selectedPaper && draftPaper.id === selectedPaper.id && !isPaperDraftEqual(draftPaper, selectedPaper)),
+    [draftPaper, selectedPaper]
+  );
+
+  useEffect(() => {
+    if (!selectedPaper) {
+      setDraftPaper(null);
+      return;
+    }
+    setDraftPaper((current) => {
+      if (!current || current.id !== selectedPaper.id) {
+        return selectedPaper;
+      }
+      if (isPaperDraftEqual(current, selectedPaper)) {
+        return selectedPaper;
+      }
+      return mergeServerMetaIntoDraft(current, selectedPaper);
+    });
+  }, [selectedPaper]);
+
   const yearTags = useMemo(() => state.tags.filter((tag) => tag.kind === "year"), [state.tags]);
   const topicTags = useMemo(() => state.tags.filter((tag) => tag.kind === "topic"), [state.tags]);
   const visibleTopicTags = useMemo(
     () => topicTags.filter((tag) => tagMatchesQuery(tag, topicTagQuery)),
     [topicTags, topicTagQuery]
   );
-  const visibleSettingsTags = useMemo(
-    () => topicTags.filter((tag) => tagMatchesQuery(tag, settingsTagQuery)),
-    [topicTags, settingsTagQuery]
+
+  const searchablePapers = useMemo(
+    () => state.papers.map((paper) => ({ paper, haystack: paperSearchHaystack(paper) })),
+    [state.papers]
   );
 
-  function showToast(text: string, type: Toast["type"] = "info") {
+  const filteredPapers = useMemo(() => {
+    const needle = query.trim().toLowerCase();
+    if (!needle) return state.papers;
+    return searchablePapers.filter((entry) => entry.haystack.includes(needle)).map((entry) => entry.paper);
+  }, [query, state.papers, searchablePapers]);
+
+  const showToast = useCallback((text: string, type: Toast["type"] = "info") => {
     setToast({ text, type });
-  }
+  }, []);
 
-  function applySavedModelConfig(next: ModelConfigState) {
-    setConfig(next);
-    setSavedConfig(next);
-    setState((current) => ({ ...current, config: next }));
-  }
-
-  useEffect(() => {
-    if (!toast) return;
-    const timeout = toast.type === "error" ? 6000 : 2500;
-    const timer = window.setTimeout(() => setToast(null), timeout);
-    return () => window.clearTimeout(timer);
-  }, [toast]);
-
-  async function load(tag = activeTag, sort = sortOrder, tagIds = selectedTagIds) {
+  const load = useCallback(async (tag = activeTag, sort = sortOrder, tagIds = selectedTagIds) => {
     const params = new URLSearchParams();
     if (tag) params.set("tag_id", tag);
     for (const tagId of tagIds) params.append("tag_ids", tagId);
@@ -177,38 +194,57 @@ function App() {
     setState(data);
     if (!configInitialized.current) {
       configInitialized.current = true;
-      setConfig(data.config);
       setSavedConfig(data.config);
     }
-    if (selectedId && !data.papers.some((paper) => paper.id === selectedId)) {
-      setSelectedId(data.papers[0]?.id ?? null);
-    }
-  }
+    setSelectedId((currentSelectedId) => {
+      if (currentSelectedId && !data.papers.some((paper) => paper.id === currentSelectedId)) {
+        return data.papers[0]?.id ?? null;
+      }
+      return currentSelectedId;
+    });
+  }, [activeTag, sortOrder, selectedTagIds]);
 
-  function hasUnsavedTagSettings() {
-    const tagDraftChanged = editingTag && (
-      tagDraft.name !== editingTag.name ||
-      tagDraft.aliases !== editingTag.aliases.join("；") ||
-      tagDraft.description !== editingTag.description
-    );
-    return Boolean(tagDraftChanged || newTagName.trim() || newTagAliases.trim());
-  }
+  const applySavedModelConfig = useCallback((next: ModelConfigState) => {
+    setSavedConfig(next);
+    setState((current) => ({ ...current, config: next }));
+  }, []);
 
-  function requestCloseSettings() {
-    const nextSavedConfig = savedConfig;
-    const nextConfigDraft = config;
-    const hasUnsaved = JSON.stringify(nextConfigDraft) !== JSON.stringify(nextSavedConfig) || hasUnsavedTagSettings();
-    if (hasUnsaved && !window.confirm("设置中有尚未保存的更改，放弃这些更改并关闭吗？")) return;
-    if (hasUnsaved) {
-      setConfig(nextSavedConfig);
-      setState((current) => ({ ...current, config: nextSavedConfig }));
-      setNewTagName("");
-      setNewTagAliases("");
-      setEditingTag(null);
-      setTagDraft({ name: "", aliases: "", description: "" });
-    }
-    setShowConfig(false);
-  }
+  useEffect(() => {
+    if (!toast) return;
+    const timeout = toast.type === "error" ? 6000 : 2600;
+    const timer = window.setTimeout(() => setToast(null), timeout);
+    return () => window.clearTimeout(timer);
+  }, [toast]);
+
+  const confirmDiscardIfDirty = useCallback(() => {
+    if (!isPaperDirty || !preferences.confirmBeforeDiscardDraft) return true;
+    return window.confirm("当前文献详情有尚未保存的更改，确定放弃这些更改并切换吗？");
+  }, [isPaperDirty, preferences.confirmBeforeDiscardDraft]);
+
+  const selectPaper = useCallback((paperId: string) => {
+    if (paperId === selectedPaper?.id) return;
+    if (!confirmDiscardIfDirty()) return;
+    setSelectedId(paperId);
+  }, [selectedPaper?.id, confirmDiscardIfDirty]);
+
+  const chooseSort = useCallback(async (nextSort: SortMode) => {
+    setSortOrder(nextSort);
+    setSelectedId(null);
+    await load(activeTag, nextSort, selectedTagIds);
+  }, [activeTag, selectedTagIds, load]);
+
+  const updatePreferences = useCallback((next: UserPreferences) => {
+    setPreferences((prev) => {
+      if (next.defaultSort !== prev.defaultSort) {
+        void chooseSort(next.defaultSort);
+      }
+      if (next.defaultShowTitleTranslation !== prev.defaultShowTitleTranslation) {
+        setShowTitleTranslation(next.defaultShowTitleTranslation);
+      }
+      return next;
+    });
+    savePreferences(next);
+  }, [chooseSort]);
 
   useEffect(() => {
     load().catch((error) => showToast(error.message, "error"));
@@ -225,29 +261,46 @@ function App() {
           }
         })
         .catch((error) => showToast(error instanceof Error ? error.message : "读取补查状态失败", "error"));
-    }, 1200);
+    }, 1000);
     return () => window.clearTimeout(timer);
-  }, [showConfig, settingsTab, partitionBatchStatus]);
+  }, [showConfig, settingsTab, partitionBatchStatus, load, showToast]);
 
   useEffect(() => {
+    const pendingPapers = state.papers.filter((paper) => ["pending", "processing"].includes(paper.status));
+    if (pendingPapers.length === 0) return;
+
     const timer = window.setInterval(() => {
-      if (state.papers.some((paper) => ["pending", "processing"].includes(paper.status))) {
-        load().catch(() => undefined);
-      }
-    }, 2500);
+      const params = new URLSearchParams();
+      for (const paper of pendingPapers) params.append("ids", paper.id);
+      api<PaperStatusSummary[]>(`/api/papers/status?${params}`)
+        .then((summaries) => {
+          const changed = summaries.some((summary) => {
+            const current = pendingPapers.find((paper) => paper.id === summary.id);
+            return current && (current.status !== summary.status || current.updated_at !== summary.updated_at);
+          });
+          if (changed || summaries.length !== pendingPapers.length) {
+            load().catch(() => undefined);
+          }
+        })
+        .catch(() => {
+          load().catch(() => undefined);
+        });
+    }, 2000);
     return () => window.clearInterval(timer);
-  }, [state.papers, activeTag, sortOrder, selectedTagIds]);
+  }, [state.papers, load]);
+
+  const dialogLockRef = useRef({ showConfig, tagSubmitting, paperRemoving });
+  dialogLockRef.current = { showConfig, tagSubmitting, paperRemoving };
 
   useEffect(() => {
     function closeOnEscape(event: KeyboardEvent) {
       if (event.key !== "Escape") return;
-      if (showConfig) {
-        requestCloseSettings();
-        return;
-      }
+      const locks = dialogLockRef.current;
+      if (locks.showConfig) return;
       setPaperContextMenu(null);
-      if (!tagSubmitting) setAddTagDialog(null);
-      if (!paperRemoving) setRemovePaperDialog(null);
+      if (!locks.tagSubmitting) setAddTagDialog(null);
+      if (!locks.paperRemoving) setRemovePaperDialog(null);
+      setFileConflict(null);
     }
     function closeOnOutsideClick(event: MouseEvent) {
       if (event.target instanceof Element && !event.target.closest(".paper-context-menu")) {
@@ -260,39 +313,106 @@ function App() {
       window.removeEventListener("keydown", closeOnEscape);
       window.removeEventListener("mousedown", closeOnOutsideClick);
     };
-  }, [showConfig, config, savedConfig, editingTag, tagDraft, newTagName, newTagAliases, tagSubmitting, paperRemoving]);
+  }, []);
 
-  const filteredPapers = useMemo(() => {
-    const needle = query.trim().toLowerCase();
-    if (!needle) return state.papers;
-    return state.papers.filter((paper) => {
-      const haystack = [
-        paper.title,
-        paper.title_zh,
-        paper.abstract,
-        paper.notes,
-        paper.file_name,
-        paper.publication_date,
-        paper.doi_url,
-        paper.journal_name,
-        ...paper.authors,
-        ...paper.affiliations,
-        ...paper.tags.map((tag) => tag.name)
-      ]
-        .filter(Boolean)
-        .join(" ")
-        .toLowerCase();
-      return haystack.includes(needle);
-    });
-  }, [query, state.papers]);
-
-  function applyPaper(nextPaper: Paper) {
+  const applyPaper = useCallback((nextPaper: Paper, { syncDraft = true }: { syncDraft?: boolean } = {}) => {
     setState((current) => ({
       ...current,
       papers: current.papers.map((paper) => (paper.id === nextPaper.id ? nextPaper : paper))
     }));
     setSelectedId(nextPaper.id);
-  }
+    if (syncDraft) {
+      setDraftPaper((current) => {
+        if (!current || current.id !== nextPaper.id) {
+          return nextPaper;
+        }
+        return mergeServerMetaIntoDraft(current, nextPaper);
+      });
+    }
+  }, []);
+
+  const savePaper = useCallback(async (paper: Paper) => {
+    try {
+      const nextPaper = await api<Paper>(`/api/papers/${paper.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          title: paper.title,
+          title_zh: paper.title_zh,
+          abstract: paper.abstract,
+          notes: paper.notes,
+          authors: paper.authors,
+          affiliations: paper.affiliations,
+          publication_date: paper.publication_date,
+          doi_url: paper.doi_url,
+          journal_name: paper.journal_name
+        })
+      });
+      setDraftPaper(nextPaper);
+      applyPaper(nextPaper, { syncDraft: false });
+      showToast("文献信息已保存", "success");
+      await load();
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : "保存失败", "error");
+    }
+  }, [applyPaper, load, showToast]);
+
+  const shortcutContextRef = useRef({
+    showConfig,
+    addTagDialog,
+    removePaperDialog,
+    fileConflict,
+    draftPaper,
+    filteredPapers,
+    selectedPaper,
+    savePaper,
+    selectPaper,
+    showToast
+  });
+  shortcutContextRef.current = {
+    showConfig,
+    addTagDialog,
+    removePaperDialog,
+    fileConflict,
+    draftPaper,
+    filteredPapers,
+    selectedPaper,
+    savePaper,
+    selectPaper,
+    showToast
+  };
+
+  useEffect(() => {
+    function onKeyDown(event: KeyboardEvent) {
+      const ctx = shortcutContextRef.current;
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
+        event.preventDefault();
+        if (event.repeat || ctx.showConfig) return;
+        if (!ctx.draftPaper) {
+          ctx.showToast("当前没有可保存的文献", "info");
+          return;
+        }
+        ctx.savePaper(ctx.draftPaper).catch(() => undefined);
+        return;
+      }
+
+      if (ctx.showConfig || ctx.addTagDialog || ctx.removePaperDialog || ctx.fileConflict) return;
+      if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+      const target = event.target;
+      if (target instanceof HTMLElement && ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName)) return;
+      if (ctx.filteredPapers.length === 0) return;
+
+      event.preventDefault();
+      const currentIndex = ctx.filteredPapers.findIndex((paper) => paper.id === ctx.selectedPaper?.id);
+      const nextIndex = event.key === "ArrowDown"
+        ? Math.min(ctx.filteredPapers.length - 1, currentIndex < 0 ? 0 : currentIndex + 1)
+        : Math.max(0, currentIndex < 0 ? 0 : currentIndex - 1);
+      const nextPaper = ctx.filteredPapers[nextIndex];
+      if (nextPaper) ctx.selectPaper(nextPaper.id);
+    }
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
   function showConflictIfNeeded(error: unknown): boolean {
     if (!isFileConflict(error)) return false;
@@ -300,7 +420,7 @@ function App() {
     return true;
   }
 
-  async function selectFiles() {
+  const selectFiles = useCallback(async () => {
     setBusy(true);
     showToast("正在等待文件选择...");
     try {
@@ -312,35 +432,35 @@ function App() {
     } finally {
       setBusy(false);
     }
-  }
+  }, [load, showToast]);
 
-  async function openPaper(paper: Paper) {
+  const openPaper = useCallback(async (paper: Paper) => {
     try {
       const result = await api<{ status: string; message?: string }>(`/api/papers/${paper.id}/open`, { method: "POST" });
       showToast(result.message ?? "已请求打开 PDF，请查看任务栏。", "success");
     } catch (error) {
       showToast(error instanceof Error ? error.message : "打开失败", "error");
     }
-  }
+  }, [showToast]);
 
-  function openDoi(paper: Paper) {
+  const openDoi = useCallback((paper: Paper) => {
     if (!paper.doi_url) {
       showToast("暂无 DOI 来源", "info");
       return;
     }
     window.open(paper.doi_url, "_blank", "noopener,noreferrer");
-  }
+  }, [showToast]);
 
-  async function openFolder(paper: Paper) {
+  const openFolder = useCallback(async (paper: Paper) => {
     try {
       const result = await api<{ status: string; message?: string }>(`/api/papers/${paper.id}/open-folder`, { method: "POST" });
       showToast(result.message ?? "已打开 PDF 所在文件夹。", "success");
     } catch (error) {
       showToast(error instanceof Error ? error.message : "打开文件夹失败", "error");
     }
-  }
+  }, [showToast]);
 
-  async function relinkFile(paper: Paper) {
+  const relinkFile = useCallback(async (paper: Paper) => {
     try {
       const nextPaper = await api<Paper>(`/api/papers/${paper.id}/relink-file`, { method: "POST" });
       applyPaper(nextPaper);
@@ -349,9 +469,9 @@ function App() {
       if (showConflictIfNeeded(error)) return;
       showToast(error instanceof Error ? error.message : "重新链接文件失败", "error");
     }
-  }
+  }, [applyPaper, showToast]);
 
-  async function selectAttachments(paper: Paper) {
+  const selectAttachments = useCallback(async (paper: Paper) => {
     try {
       const nextPaper = await api<Paper>(`/api/papers/${paper.id}/attachments/select`, { method: "POST" });
       applyPaper(nextPaper);
@@ -360,16 +480,41 @@ function App() {
       if (showConflictIfNeeded(error)) return;
       showToast(error instanceof Error ? error.message : "添加补充文件失败", "error");
     }
-  }
+  }, [applyPaper, showToast]);
 
-  async function openLibraryFolder() {
+  const openLibraryFolder = useCallback(async () => {
     try {
       const result = await api<{ status: string; message?: string }>("/api/library/open", { method: "POST" });
       showToast(result.message ?? "已打开文件库文件夹。", "success");
     } catch (error) {
       showToast(error instanceof Error ? error.message : "打开文件库失败", "error");
     }
-  }
+  }, [showToast]);
+
+  const migrateLibrary = useCallback(async () => {
+    if (libraryMigrating) return;
+    setLibraryMigrating(true);
+    try {
+      const result = await api<{
+        status: string;
+        migrated?: number;
+        already_in_library?: number;
+        skipped_missing?: number;
+        failed?: number;
+        message?: string;
+      }>("/api/library/migrate", { method: "POST" });
+      showToast(
+        `${result.message ?? "整理完成"}：迁入 ${result.migrated ?? 0} 个，已在库 ${result.already_in_library ?? 0} 个`,
+        "success"
+      );
+      await load();
+    } catch (error) {
+      if (showConflictIfNeeded(error)) return;
+      showToast(error instanceof Error ? error.message : "整理文件库失败", "error");
+    } finally {
+      setLibraryMigrating(false);
+    }
+  }, [libraryMigrating, load, showToast]);
 
   async function openConflictFolder(conflict: FileConflict) {
     try {
@@ -393,12 +538,13 @@ function App() {
         showToast(result.message ?? "已取消文件处理", "info");
       }
       setFileConflict(null);
+      await load();
     } catch (error) {
       showToast(error instanceof Error ? error.message : "处理文件冲突失败", "error");
     }
   }
 
-  async function openAttachment(paper: Paper, attachment: PaperAttachment) {
+  const openAttachment = useCallback(async (paper: Paper, attachment: PaperAttachment) => {
     try {
       const result = await api<{ status: string; message?: string }>(
         `/api/papers/${paper.id}/attachments/${attachment.id}/open`,
@@ -408,9 +554,9 @@ function App() {
     } catch (error) {
       showToast(error instanceof Error ? error.message : "打开补充文件失败", "error");
     }
-  }
+  }, [showToast]);
 
-  async function openAttachmentFolder(paper: Paper, attachment: PaperAttachment) {
+  const openAttachmentFolder = useCallback(async (paper: Paper, attachment: PaperAttachment) => {
     try {
       const result = await api<{ status: string; message?: string }>(
         `/api/papers/${paper.id}/attachments/${attachment.id}/open-folder`,
@@ -420,9 +566,9 @@ function App() {
     } catch (error) {
       showToast(error instanceof Error ? error.message : "打开补充文件夹失败", "error");
     }
-  }
+  }, [showToast]);
 
-  async function removeAttachment(paper: Paper, attachment: PaperAttachment) {
+  const removeAttachment = useCallback(async (paper: Paper, attachment: PaperAttachment) => {
     const confirmed = window.confirm(`只移除补充文件关联，不会删除本地文件。\n\n${attachment.file_name}`);
     if (!confirmed) return;
     try {
@@ -432,9 +578,9 @@ function App() {
     } catch (error) {
       showToast(error instanceof Error ? error.message : "移除补充文件失败", "error");
     }
-  }
+  }, [applyPaper, showToast]);
 
-  async function reprocess(paper: Paper) {
+  const reprocess = useCallback(async (paper: Paper) => {
     try {
       await api(`/api/papers/${paper.id}/reprocess`, { method: "POST" });
       showToast("已加入重新提取队列", "success");
@@ -442,13 +588,13 @@ function App() {
     } catch (error) {
       showToast(error instanceof Error ? error.message : "重新提取失败", "error");
     }
-  }
+  }, [load, showToast]);
 
-  function openRemovePaper(paper: Paper) {
+  const openRemovePaper = useCallback((paper: Paper) => {
     setPaperContextMenu(null);
     setRemovePaperError(null);
     setRemovePaperDialog({ paper, deleteLocalFiles: false });
-  }
+  }, []);
 
   async function removePaper() {
     if (!removePaperDialog || paperRemoving) return;
@@ -477,47 +623,18 @@ function App() {
     }
   }
 
-  async function savePaper(paper: Paper) {
-    try {
-      const nextPaper = await api<Paper>(`/api/papers/${paper.id}`, {
-        method: "PATCH",
-        body: JSON.stringify({
-          title: paper.title,
-          title_zh: paper.title_zh,
-          abstract: paper.abstract,
-          notes: paper.notes,
-          authors: paper.authors,
-          affiliations: paper.affiliations,
-          publication_date: paper.publication_date,
-          doi_url: paper.doi_url,
-          journal_name: paper.journal_name
-        })
-      });
-      applyPaper(nextPaper);
-      showToast("文献信息已保存", "success");
-      await load();
-    } catch (error) {
-      showToast(error instanceof Error ? error.message : "保存失败", "error");
-    }
-  }
-
-  async function lookupPartition(paper: Paper) {
+  const lookupPartition = useCallback(async (paper: Paper) => {
     setAiBusy(`partition:${paper.id}`);
     try {
       const result = await api<{ paper: Paper; matched: boolean; journal_name: string | null }>(
         `/api/papers/${paper.id}/lookup-partition`,
         { method: "POST", body: JSON.stringify({ journal_name: paper.journal_name }) }
       );
-      applyPaper({
-        ...result.paper,
-        title: paper.title,
-        title_zh: paper.title_zh,
-        abstract: paper.abstract,
-        authors: paper.authors,
-        affiliations: paper.affiliations,
-        publication_date: paper.publication_date,
-        doi_url: paper.doi_url
-      });
+      applyPaper(result.paper);
+      setDraftPaper((current) => (current && current.id === paper.id ? {
+        ...mergeServerMetaIntoDraft(current, result.paper),
+        journal_name: current.journal_name || result.journal_name
+      } : current));
       showToast(
         result.matched ? "期刊分区已更新，候选标签已放入待确认区" : `未匹配到分区${result.journal_name ? `：${result.journal_name}` : "，也未识别到期刊名"}`,
         result.matched ? "success" : "info"
@@ -527,9 +644,9 @@ function App() {
     } finally {
       setAiBusy(null);
     }
-  }
+  }, [applyPaper, showToast]);
 
-  async function lookupAllPartitions() {
+  const lookupAllPartitions = useCallback(async () => {
     try {
       const status = await api<PartitionBatchStatus>("/api/partitions/lookup-all", {
         method: "POST",
@@ -542,9 +659,9 @@ function App() {
     } catch (error) {
       showToast(error instanceof Error ? error.message : "启动批量补查失败", "error");
     }
-  }
+  }, [partitionBatchScope, showToast]);
 
-  async function cancelPartitionLookup() {
+  const cancelPartitionLookup = useCallback(async () => {
     try {
       const status = await api<PartitionBatchStatus>("/api/partitions/lookup-all/cancel", { method: "POST" });
       setPartitionBatchStatus(status);
@@ -552,80 +669,95 @@ function App() {
     } catch (error) {
       showToast(error instanceof Error ? error.message : "停止批量补查失败", "error");
     }
-  }
+  }, [showToast]);
 
-  useEffect(() => {
-    function saveOnShortcut(event: KeyboardEvent) {
-      if (event.key.toLowerCase() !== "s" || (!event.ctrlKey && !event.metaKey)) return;
-      event.preventDefault();
-      if (event.repeat) return;
-      if (showConfig) return;
-      if (!selectedPaper) {
-        showToast("当前没有可保存的文献", "info");
-        return;
-      }
-      savePaper(selectedPaper).catch(() => undefined);
-    }
-
-    window.addEventListener("keydown", saveOnShortcut);
-    return () => window.removeEventListener("keydown", saveOnShortcut);
-  }, [showConfig, selectedPaper, activeTag, sortOrder, selectedTagIds]);
-
-  async function translateTitle(paper: Paper) {
+  const translateTitle = useCallback(async (paper: Paper) => {
     if (paper.title_zh && !window.confirm("当前已有标题翻译，是否用 AI 结果覆盖？")) return;
     setAiBusy(`translate:${paper.id}`);
     try {
       const nextPaper = await api<Paper>(`/api/papers/${paper.id}/translate-title`, { method: "POST" });
       applyPaper(nextPaper);
+      setDraftPaper((current) => (current && current.id === nextPaper.id ? { ...current, title_zh: nextPaper.title_zh } : nextPaper));
       showToast("标题翻译已生成", "success");
     } catch (error) {
       showToast(error instanceof Error ? error.message : "标题翻译失败", "error");
     } finally {
       setAiBusy(null);
     }
-  }
+  }, [applyPaper, showToast]);
 
-  async function generateAbstract(paper: Paper) {
+  const generateAbstract = useCallback(async (paper: Paper) => {
     if (paper.abstract && !window.confirm("当前已有摘要，是否用 AI 结果覆盖？")) return;
     setAiBusy(`abstract:${paper.id}`);
     try {
       const nextPaper = await api<Paper>(`/api/papers/${paper.id}/generate-abstract`, { method: "POST" });
       applyPaper(nextPaper);
+      setDraftPaper((current) => (current && current.id === nextPaper.id ? { ...current, abstract: nextPaper.abstract } : nextPaper));
       showToast("摘要已生成", "success");
     } catch (error) {
       showToast(error instanceof Error ? error.message : "摘要生成失败", "error");
     } finally {
       setAiBusy(null);
     }
-  }
+  }, [applyPaper, showToast]);
 
-  async function createTag() {
-    const name = newTagName.trim();
-    if (!name) return;
+  const createTagFromSettings = useCallback(async (name: string, aliases: string[]) => {
     try {
-      const aliases = newTagAliases.trim() ? splitTextList(newTagAliases) : [name];
       await api<TagItem>("/api/tags", {
         method: "POST",
         body: JSON.stringify({ name, aliases, description: "" })
       });
-      setNewTagName("");
-      setNewTagAliases("");
       showToast("主题标签已创建", "success");
       await load();
+      return true;
     } catch (error) {
       showToast(error instanceof Error ? error.message : "创建标签失败", "error");
+      return false;
     }
-  }
+  }, [load, showToast]);
 
-  function openPaperContextMenu(event: React.MouseEvent, paper: Paper) {
+  const updateTagFromSettings = useCallback(async (tagId: string, name: string, aliases: string[], description: string) => {
+    try {
+      const updated = await api<TagItem>(`/api/tags/${tagId}`, {
+        method: "PUT",
+        body: JSON.stringify({ name, aliases, description })
+      });
+      showToast("标签已更新", "success");
+      await load();
+      return updated;
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : "标签更新失败", "error");
+      return null;
+    }
+  }, [load, showToast]);
+
+  const removeTagFromSettings = useCallback(async (tag: TagItem) => {
+    const confirmed = window.confirm(`移除主题标签会把它从所有文献上解绑，但不会删除任何文献或 PDF。\n\n${tag.name}`);
+    if (!confirmed) return false;
+    try {
+      await api<{ status: string; tag: TagItem }>(`/api/tags/${tag.id}`, { method: "DELETE" });
+      const nextActiveTag = activeTag === tag.id ? "" : activeTag;
+      if (activeTag === tag.id) setActiveTag("");
+      const nextTagIds = selectedTagIds.filter((tagId) => tagId !== tag.id);
+      setSelectedTagIds(nextTagIds);
+      showToast("主题标签已移除", "success");
+      await load(nextActiveTag, sortOrder, nextTagIds);
+      return true;
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : "移除标签失败", "error");
+      return false;
+    }
+  }, [activeTag, selectedTagIds, sortOrder, load, showToast]);
+
+  const openPaperContextMenu = useCallback((event: React.MouseEvent, paper: Paper) => {
     event.preventDefault();
-    setSelectedId(paper.id);
+    selectPaper(paper.id);
     setPaperContextMenu({
       paper,
       x: Math.max(8, Math.min(event.clientX, window.innerWidth - 192)),
       y: Math.max(8, Math.min(event.clientY, window.innerHeight - 96))
     });
-  }
+  }, [selectPaper]);
 
   function openAddTagDialog(paper: Paper) {
     setPaperContextMenu(null);
@@ -662,7 +794,7 @@ function App() {
       setAddTagDialog(null);
       showToast(
         topicTags.some((item) => item.id === tag.id)
-          ? "已关联已有标签；如需调整别名，请到标签设置编辑"
+          ? "已关联已有标签；如需调整别名，请到标签管理编辑"
           : "标签已创建并关联到文献",
         "success"
       );
@@ -674,53 +806,7 @@ function App() {
     }
   }
 
-  function openTagEditor(tag: TagItem) {
-    setEditingTag(tag);
-    setTagDraft({
-      name: tag.name,
-      aliases: tag.aliases.join("；"),
-      description: tag.description
-    });
-  }
-
-  async function saveTagEdit() {
-    if (!editingTag) return;
-    try {
-      await api<TagItem>(`/api/tags/${editingTag.id}`, {
-        method: "PUT",
-        body: JSON.stringify({
-          name: tagDraft.name.trim(),
-          aliases: splitTextList(tagDraft.aliases),
-          description: tagDraft.description.trim()
-        })
-      });
-      setEditingTag(null);
-      showToast("标签已更新", "success");
-      await load();
-    } catch (error) {
-      showToast(error instanceof Error ? error.message : "标签更新失败", "error");
-    }
-  }
-
-  async function removeTag(tag: TagItem) {
-    const confirmed = window.confirm(`移除主题标签会把它从所有文献上解绑，但不会删除任何文献或 PDF。\n\n${tag.name}`);
-    if (!confirmed) return;
-    try {
-      await api<{ status: string; tag: TagItem }>(`/api/tags/${tag.id}`, { method: "DELETE" });
-      if (activeTag === tag.id) {
-        setActiveTag("");
-      }
-      const nextTagIds = selectedTagIds.filter((tagId) => tagId !== tag.id);
-      setSelectedTagIds(nextTagIds);
-      setEditingTag(null);
-      showToast("主题标签已移除", "success");
-      await load(activeTag === tag.id ? "" : activeTag, sortOrder, nextTagIds);
-    } catch (error) {
-      showToast(error instanceof Error ? error.message : "移除标签失败", "error");
-    }
-  }
-
-  async function setPaperTags(paper: Paper, tagId: string) {
+  const setPaperTags = useCallback(async (paper: Paper, tagId: string) => {
     const currentTopicTags = paper.tags.filter((tag) => tag.kind === "topic");
     const exists = currentTopicTags.some((tag) => tag.id === tagId);
     const tag = topicTags.find((item) => item.id === tagId);
@@ -736,9 +822,9 @@ function App() {
     } catch (error) {
       showToast(error instanceof Error ? error.message : "更新标签失败", "error");
     }
-  }
+  }, [topicTags, applyPaper, load, showToast]);
 
-  async function handleSuggestion(suggestion: TagSuggestion, action: "approve" | "reject") {
+  const handleSuggestion = useCallback(async (suggestion: TagSuggestion, action: "approve" | "reject") => {
     try {
       const next = await api<Paper | { status: string }>(`/api/suggestions/${suggestion.id}/${action}`, { method: "POST" });
       if ("id" in next) applyPaper(next);
@@ -746,18 +832,18 @@ function App() {
     } catch (error) {
       showToast(error instanceof Error ? error.message : "处理标签建议失败", "error");
     }
-  }
+  }, [applyPaper, load, showToast]);
 
-  async function handlePartitionSuggestion(suggestion: PartitionSuggestion, action: "approve" | "reject") {
+  const handlePartitionSuggestion = useCallback(async (suggestion: PartitionSuggestion, action: "approve" | "reject") => {
     try {
       const next = await api<Paper>(`/api/partition-suggestions/${suggestion.id}/${action}`, { method: "POST" });
       applyPaper(next);
     } catch (error) {
       showToast(error instanceof Error ? error.message : "处理分区建议失败", "error");
     }
-  }
+  }, [applyPaper, showToast]);
 
-  function openSettings(tab: SettingsTab = "model_configs") {
+  const openSettings = useCallback((tab: SettingsTab = "model_configs") => {
     setSettingsTab(tab);
     setShowConfig(true);
     if (tab === "partitions") {
@@ -770,46 +856,86 @@ function App() {
         })
         .catch(() => undefined);
     }
-  }
+  }, [load, showToast]);
 
-  async function chooseTag(tagId: string) {
+  const chooseTag = useCallback(async (tagId: string) => {
+    if (!confirmDiscardIfDirty()) return;
     const clearsTopicFilters = tagId === "" || tagId === "unclassified" || tagId === "failed";
     const nextTagIds = clearsTopicFilters ? [] : selectedTagIds;
     setActiveTag(tagId);
     if (clearsTopicFilters) setSelectedTagIds([]);
     setSelectedId(null);
     await load(tagId, sortOrder, nextTagIds);
-  }
+  }, [confirmDiscardIfDirty, selectedTagIds, sortOrder, load]);
 
-  async function toggleTagFilter(tagId: string) {
+  const toggleTagFilter = useCallback(async (tagId: string) => {
+    if (!confirmDiscardIfDirty()) return;
     const nextTagIds = selectedTagIds.includes(tagId)
       ? selectedTagIds.filter((item) => item !== tagId)
       : [...selectedTagIds, tagId];
     setSelectedTagIds(nextTagIds);
     setSelectedId(null);
     await load(activeTag, sortOrder, nextTagIds);
-  }
+  }, [confirmDiscardIfDirty, selectedTagIds, activeTag, sortOrder, load]);
 
-  async function chooseSort(nextSort: SortMode) {
-    setSortOrder(nextSort);
+  const clearTagFilters = useCallback(async () => {
+    if (!confirmDiscardIfDirty()) return;
+    setSelectedTagIds([]);
     setSelectedId(null);
-    await load(activeTag, nextSort, selectedTagIds);
-  }
+    await load(activeTag, sortOrder, []);
+  }, [confirmDiscardIfDirty, activeTag, sortOrder, load]);
+
+  const handleToggleTitleTranslation = useCallback(() => {
+    setShowTitleTranslation((value) => !value);
+  }, []);
+
+  const handleRefresh = useCallback(() => {
+    load().catch((error) => showToast(error.message, "error"));
+  }, [load, showToast]);
+
+  const handleDiscardDraft = useCallback(() => {
+    setDraftPaper(selectedPaper);
+  }, [selectedPaper]);
+
+  const handleOpenModelSettings = useCallback(() => {
+    openSettings("model_configs");
+  }, [openSettings]);
+
+  const activeProfileName = savedConfig.profiles.find((p) => p.id === savedConfig.active_profile_id)?.name ?? null;
 
   return (
     <div className="app-shell">
       <header className="topbar">
-        <div>
-          <p className="eyebrow">Local Paper Index</p>
-          <h1>科研文献管理器</h1>
+        <div className="topbar-brand">
+          <div className="brand-mark" aria-hidden="true">L</div>
+          <div>
+            <p className="eyebrow">Local Paper Index</p>
+            <h1>科研文献管理器</h1>
+          </div>
         </div>
         <div className="toolbar">
-          <button className="ghost-button" onClick={() => openSettings("model_configs")} title="设置">
-            <Settings size={18} />
+          <button
+            type="button"
+            className="model-chip-button"
+            onClick={() => openSettings("model_configs")}
+            title="打开模型配置"
+          >
+            <span className={`model-status-light${activeProfileName ? " is-active" : ""}`} />
+            <span>{activeProfileName ? activeProfileName : "未配置模型"}</span>
           </button>
-          <button className="primary-button" onClick={selectFiles} disabled={busy}>
-            {busy ? <Loader2 className="spin" size={18} /> : <FilePlus2 size={18} />}
-            添加 PDF
+          <button
+            type="button"
+            className="ghost-button settings-trigger"
+            onClick={() => openSettings("general")}
+            title="偏好设置"
+            aria-label="偏好设置"
+          >
+            <Settings size={16} />
+            <span>设置</span>
+          </button>
+          <button type="button" className="primary-button" onClick={selectFiles} disabled={busy}>
+            {busy ? <Loader2 className="spin" size={16} /> : <FilePlus2 size={16} />}
+            导入 PDF
           </button>
         </div>
       </header>
@@ -821,133 +947,49 @@ function App() {
       )}
 
       <main className="workspace">
-        <aside className="sidebar">
-          <button className={activeTag === "" ? "nav-item active" : "nav-item"} onClick={() => chooseTag("")}>
-            全部文献 <span>{state.counts.all}</span>
-          </button>
-          <button
-            className={activeTag === "unclassified" ? "nav-item active" : "nav-item"}
-            onClick={() => chooseTag("unclassified")}
-          >
-            无主题标签 <span>{state.counts.unclassified}</span>
-          </button>
-          <button className={activeTag === "failed" ? "nav-item active" : "nav-item"} onClick={() => chooseTag("failed")}>
-            提取异常 <span>{state.counts.failed}</span>
-          </button>
+        <Sidebar
+          activeTag={activeTag}
+          selectedTagIds={selectedTagIds}
+          counts={state.counts}
+          topicTagQuery={topicTagQuery}
+          onTopicTagQueryChange={setTopicTagQuery}
+          visibleTopicTags={visibleTopicTags}
+          yearTags={yearTags}
+          onChooseTag={chooseTag}
+          onToggleTagFilter={toggleTagFilter}
+          onClearTagFilters={clearTagFilters}
+        />
 
-          <div className="sidebar-title">主题标签</div>
-          <div className="tag-search">
-            <Search size={14} />
-            <input
-              value={topicTagQuery}
-              onChange={(event) => setTopicTagQuery(event.target.value)}
-              placeholder="检索标签或别名"
-            />
-          </div>
-          <div className="tag-list topic-list">
-            {visibleTopicTags.map((tag) => (
-              <button
-                key={tag.id}
-                className={selectedTagIds.includes(tag.id) ? "tag-toggle filter-chip active" : "tag-toggle filter-chip"}
-                onClick={() => toggleTagFilter(tag.id)}
-                aria-pressed={selectedTagIds.includes(tag.id)}
-                title={tag.description || tag.name}
-              >
-                {tag.name}
-                <b>{tag.use_count}</b>
-              </button>
-            ))}
-            {visibleTopicTags.length === 0 && <p className="muted mini">没有匹配的主题标签。</p>}
-          </div>
-          <div className="sidebar-title">年份标签</div>
-          <div className="tag-list year-list">
-            {yearTags.length === 0 ? (
-              <p className="muted mini">导入或保存出版时间后自动生成。</p>
-            ) : (
-              yearTags.map((tag) => (
-                <button
-                  key={tag.id}
-                  className={selectedTagIds.includes(tag.id) ? "tag-filter year active" : "tag-filter year"}
-                  onClick={() => toggleTagFilter(tag.id)}
-                  aria-pressed={selectedTagIds.includes(tag.id)}
-                  title={tag.description || tag.name}
-                >
-                  <Tag size={14} />
-                  <span>{tag.name}</span>
-                  <b>{tag.use_count}</b>
-                </button>
-              ))
-            )}
-          </div>
-        </aside>
-
-        <section className="paper-pane">
-          <div className="search-row">
-            <Search size={18} />
-            <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="按标题、译名、摘要、备注、作者、单位、DOI 或标签过滤" />
-            <button
-              className={showTitleTranslation ? "toggle-button active" : "toggle-button"}
-              onClick={() => setShowTitleTranslation((value) => !value)}
-              title="显示或隐藏列表中的标题译名"
-            >
-              译名
-            </button>
-            <select value={sortOrder} onChange={(event) => chooseSort(event.target.value as SortMode)} title="排序方式">
-              <option value="imported_desc">导入时间</option>
-              <option value="year_desc">年份新到旧</option>
-              <option value="year_asc">年份旧到新</option>
-            </select>
-            <button className="ghost-button" onClick={() => load()} title="刷新">
-              <RefreshCw size={17} />
-            </button>
-          </div>
-          <div className="paper-result-count" role="status">
-            {activeTag || selectedTagIds.length > 0 || query.trim() ? "筛选结果" : "全部文献"}：{filteredPapers.length} 篇
-          </div>
-          <div className="paper-list">
-            {filteredPapers.length === 0 ? (
-              <div className="empty-state">还没有匹配的文献。点击“添加 PDF”开始建立本地索引。</div>
-            ) : (
-              filteredPapers.map((paper) => (
-                <article
-                  key={paper.id}
-                  className={selectedPaper?.id === paper.id ? "paper-row selected" : "paper-row"}
-                  onClick={() => setSelectedId(paper.id)}
-                  onDoubleClick={() => openPaper(paper)}
-                  onContextMenu={(event) => openPaperContextMenu(event, paper)}
-                >
-                  <div className="paper-main">
-                    <h2>{paper.title || paper.file_name}</h2>
-                    {showTitleTranslation && paper.title_zh && <p className="title-zh">{paper.title_zh}</p>}
-                    <p>{compact(paper.authors)} · {paper.publication_date || "出版时间未识别"}</p>
-                    <div className="tag-chips">
-                      {paper.tags.map((tag) => <span className={tag.kind} key={tag.id}>{tag.name}</span>)}
-                      {!paper.tags.some((tag) => tag.kind === "topic") && <span className="muted-chip">无主题标签</span>}
-                    </div>
-                  </div>
-                  <div className="paper-status-stack">
-                    <div className={`status-pill ${paper.tag_suggestions.length || paper.partition_suggestions.length ? "incomplete" : paper.status}`}>
-                      {paper.tag_suggestions.length || paper.partition_suggestions.length ? "未完成" : statusText(paper.status)}
-                    </div>
-                    {paper.confirmed_partition_labels.length > 0 && (
-                      <div className="partition-badges">
-                        {paper.confirmed_partition_labels.map((label) => (
-                          <span className={`partition-badge ${label.category}`} key={label.id} title={`${label.name}：${label.reason}`}>{label.name}</span>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                </article>
-              ))
-            )}
-          </div>
-        </section>
+        <PaperList
+          papers={filteredPapers}
+          selectedPaper={selectedPaper}
+          query={query}
+          onQueryChange={setQuery}
+          showTitleTranslation={showTitleTranslation}
+          onToggleTitleTranslation={handleToggleTitleTranslation}
+          sortOrder={sortOrder}
+          onChooseSort={chooseSort}
+          onRefresh={handleRefresh}
+          hasActiveFilter={Boolean(activeTag || selectedTagIds.length > 0 || query.trim())}
+          hasActiveModel={Boolean(activeProfileName)}
+          compactDensity={preferences.compactListDensity}
+          dirtyPaperId={isPaperDirty && draftPaper ? draftPaper.id : null}
+          onSelectPaper={selectPaper}
+          onOpenPaper={openPaper}
+          onContextMenu={openPaperContextMenu}
+          onOpenModelSettings={handleOpenModelSettings}
+          onImportPapers={selectFiles}
+        />
 
         <DetailPane
-          paper={selectedPaper}
+          paper={draftPaper}
+          dirty={isPaperDirty}
           tags={topicTags}
           aiBusy={aiBusy}
-          onChange={applyPaper}
+          onChange={setDraftPaper}
+          onSave={savePaper}
+          onDiscardDraft={handleDiscardDraft}
+          onOpenPaper={openPaper}
           onTranslateTitle={translateTitle}
           onGenerateAbstract={generateAbstract}
           onLookupPartition={lookupPartition}
@@ -960,10 +1002,12 @@ function App() {
           onSetTag={setPaperTags}
           onSuggestion={handleSuggestion}
           onPartitionSuggestion={handlePartitionSuggestion}
-          recentTagAction={recentTagPick && selectedPaper && recentTagPick.paperId === selectedPaper.id ? recentTagPick : null}
+          recentTagAction={recentTagPick && draftPaper && recentTagPick.paperId === draftPaper.id ? recentTagPick : null}
         />
+
         <DetailActionRail
-          paper={selectedPaper}
+          paper={draftPaper}
+          dirty={isPaperDirty}
           onSave={savePaper}
           onOpenDoi={openDoi}
           onOpenFolder={openFolder}
@@ -972,326 +1016,50 @@ function App() {
         />
       </main>
 
-      {paperContextMenu && (
-        <div
-          className="paper-context-menu"
-          role="menu"
-          style={{ left: paperContextMenu.x, top: paperContextMenu.y }}
-          onContextMenu={(event) => event.preventDefault()}
-        >
-          <button role="menuitem" onClick={() => openAddTagDialog(paperContextMenu.paper)}>
-            <Tag size={15} />添加标签
-          </button>
-          <button role="menuitem" className="danger" onClick={() => openRemovePaper(paperContextMenu.paper)}>
-            <Trash2 size={15} />移除文献
-          </button>
-        </div>
-      )}
+      <Dialogs
+        paperContextMenu={paperContextMenu}
+        onOpenAddTagDialog={openAddTagDialog}
+        onOpenRemovePaper={openRemovePaper}
+        addTagDialog={addTagDialog}
+        tagSubmitting={tagSubmitting}
+        onChangeAddTagDialog={setAddTagDialog}
+        onSubmitQuickTag={submitQuickTag}
+        removePaperDialog={removePaperDialog}
+        paperRemoving={paperRemoving}
+        removePaperError={removePaperError}
+        onChangeRemovePaperDialog={setRemovePaperDialog}
+        onClearRemovePaperError={() => setRemovePaperError(null)}
+        onConfirmRemovePaper={removePaper}
+        fileConflict={fileConflict}
+        onCloseFileConflict={() => setFileConflict(null)}
+        onOpenConflictFolder={openConflictFolder}
+        onResolveFileConflict={resolveFileConflict}
+      />
 
-      {addTagDialog && (
-        <div className="modal-backdrop" onMouseDown={(event) => {
-          if (event.target === event.currentTarget && !tagSubmitting) setAddTagDialog(null);
-        }}>
-          <div className="modal paper-dialog" role="dialog" aria-modal="true" aria-labelledby="add-tag-title">
-            <div className="modal-title">
-              <h2 id="add-tag-title">添加标签</h2>
-              <button className="ghost-button" onClick={() => setAddTagDialog(null)} disabled={tagSubmitting} aria-label="关闭">
-                <X size={18} />
-              </button>
-            </div>
-            <p className="paper-dialog-subject">{addTagDialog.paper.title || addTagDialog.paper.file_name}</p>
-            <form onSubmit={(event) => { event.preventDefault(); submitQuickTag(); }}>
-              <label>
-                标签名
-                <input
-                  autoFocus
-                  required
-                  disabled={tagSubmitting}
-                  value={addTagDialog.name}
-                  onChange={(event) => setAddTagDialog({ ...addTagDialog, name: event.target.value })}
-                  placeholder="输入主题标签名"
-                />
-              </label>
-              <label>
-                别名
-                <input
-                  disabled={tagSubmitting}
-                  value={addTagDialog.aliases}
-                  onChange={(event) => setAddTagDialog({ ...addTagDialog, aliases: event.target.value })}
-                  placeholder="可选，默认同标签名"
-                />
-              </label>
-              <div className="paper-dialog-actions">
-                <button type="button" className="ghost-button" onClick={() => setAddTagDialog(null)} disabled={tagSubmitting}>取消</button>
-                <button type="submit" className="primary-button" disabled={tagSubmitting || !addTagDialog.name.trim()}>添加</button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
-
-      {removePaperDialog && (
-        <div className="modal-backdrop" onMouseDown={(event) => {
-          if (event.target === event.currentTarget && !paperRemoving) setRemovePaperDialog(null);
-        }}>
-          <div className="modal paper-dialog" role="dialog" aria-modal="true" aria-labelledby="remove-paper-title">
-            <div className="modal-title">
-              <h2 id="remove-paper-title">移除文献</h2>
-              <button className="ghost-button" onClick={() => setRemovePaperDialog(null)} disabled={paperRemoving} aria-label="关闭">
-                <X size={18} />
-              </button>
-            </div>
-            <p className="paper-dialog-subject">{removePaperDialog.paper.title || removePaperDialog.paper.file_name}</p>
-            <p className="paper-dialog-help">
-              {removePaperDialog.paper.attachments?.length
-                ? `关联 1 个主 PDF 和 ${removePaperDialog.paper.attachments.length} 个补充文件。`
-                : "关联 1 个主 PDF。"}
-              {!removePaperDialog.deleteLocalFiles && "本地文件将保留。"}
-            </p>
-            {removePaperError && <div className="warning" role="alert">{removePaperError}</div>}
-            <div className="paper-dialog-actions">
-              <button autoFocus className="ghost-button" onClick={() => setRemovePaperDialog(null)} disabled={paperRemoving}>取消</button>
-              <button className="danger-button" onClick={removePaper} disabled={paperRemoving}>
-                {removePaperDialog.deleteLocalFiles ? "移除并移入回收站" : "移除文献"}
-              </button>
-            </div>
-            <label className="paper-delete-option">
-              <input
-                type="checkbox"
-                checked={removePaperDialog.deleteLocalFiles}
-                disabled={paperRemoving}
-                onChange={(event) => {
-                  setRemovePaperDialog({ ...removePaperDialog, deleteLocalFiles: event.target.checked });
-                  setRemovePaperError(null);
-                }}
-              />
-              同时将本地文件移入回收站（主 PDF 和补充文件）
-            </label>
-          </div>
-        </div>
-      )}
-
-      {fileConflict && (
-        <div className="modal-backdrop" onKeyDown={(event) => {
-          if (event.key === "Enter") event.preventDefault();
-        }}>
-          <div className="modal conflict-modal" role="dialog" aria-modal="true" aria-labelledby="file-conflict-title">
-            <div className="modal-title">
-              <h2 id="file-conflict-title">文件名冲突</h2>
-              <button className="ghost-button" onClick={() => setFileConflict(null)} aria-label="关闭">
-                <X size={18} />
-              </button>
-            </div>
-            <p className="conflict-help">
-              目标文件名已经存在。自动编号会把当前文件改成不冲突的新名字；使用已有文件只会更新管理器记录，不会删除当前文件。
-            </p>
-            <div className="conflict-paths">
-              <div>
-                <b>当前文件</b>
-                <p>{fileConflict.source_path}</p>
-              </div>
-              <div>
-                <b>已存在同名文件</b>
-                <p>{fileConflict.target_path}</p>
-              </div>
-            </div>
-            {fileConflict.target_in_library && <div className="warning compact-warning">该文件已在文献管理器中存在，不能直接“使用已有文件”。</div>}
-            <div className="conflict-actions">
-              <button type="button" onClick={() => openConflictFolder(fileConflict)}>打开文件夹</button>
-              <button type="button" onClick={() => resolveFileConflict(fileConflict, "auto_number")}>自动编号</button>
-              <button type="button" onClick={() => resolveFileConflict(fileConflict, "use_existing")} disabled={fileConflict.target_in_library}>使用已有文件</button>
-              <button type="button" onClick={() => resolveFileConflict(fileConflict, "cancel")}>取消</button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {showConfig && (
-        <div className="modal-backdrop">
-          <div className={`modal settings-modal ${settingsTab === "tags" ? "settings-modal-tags" : settingsTab === "model_configs" ? "settings-modal-model" : ""}`}>
-            <div className="modal-title">
-              <h2>设置</h2>
-              <button className="ghost-button" onClick={() => requestCloseSettings()} aria-label="关闭设置" title="关闭设置">
-                <X size={18} />
-              </button>
-            </div>
-            <div className="settings-body">
-              <nav className="settings-nav">
-                <button className={settingsTab === "model_configs" ? "settings-tab active" : "settings-tab"} onClick={() => setSettingsTab("model_configs")}>
-                  模型配置
-                </button>
-                <button className={settingsTab === "tags" ? "settings-tab active" : "settings-tab"} onClick={() => setSettingsTab("tags")}>
-                  标签设置
-                </button>
-                <button className={settingsTab === "library" ? "settings-tab active" : "settings-tab"} onClick={() => setSettingsTab("library")}>
-                  文件库
-                </button>
-                <button className={settingsTab === "pdf_viewer" ? "settings-tab active" : "settings-tab"} onClick={() => setSettingsTab("pdf_viewer")}>
-                  PDF 阅读器
-                </button>
-                <button className={settingsTab === "partitions" ? "settings-tab active" : "settings-tab"} onClick={() => setSettingsTab("partitions")}>
-                  分区补查
-                </button>
-              </nav>
-              <section className="settings-panel">
-                {settingsTab === "model_configs" ? (
-                  <ModelConfigSettings
-                    value={config}
-                    savedValue={savedConfig}
-                    onChange={setConfig}
-                    onSaved={applySavedModelConfig}
-                  />
-                ) : settingsTab === "tags" ? (
-                  <>
-                    <div className="new-tag settings-new-tag">
-                      <input
-                        value={newTagName}
-                        onChange={(event) => setNewTagName(event.target.value)}
-                        onKeyDown={(event) => {
-                          if (event.key === "Enter") createTag();
-                        }}
-                        placeholder="标签名"
-                      />
-                      <input
-                        value={newTagAliases}
-                        onChange={(event) => setNewTagAliases(event.target.value)}
-                        onKeyDown={(event) => {
-                          if (event.key === "Enter") createTag();
-                        }}
-                        placeholder="别名，用分号或逗号分隔"
-                      />
-                      <button onClick={createTag}>添加</button>
-                    </div>
-                    <div className="settings-tag-workspace">
-                      <div className="settings-tag-browser">
-                        <div className="tag-search settings-tag-search">
-                          <Search size={14} />
-                          <input
-                            value={settingsTagQuery}
-                            onChange={(event) => setSettingsTagQuery(event.target.value)}
-                            placeholder="检索标签、别名或说明"
-                          />
-                        </div>
-                        <div className="settings-tag-list">
-                          {visibleSettingsTags.map((tag) => (
-                            <button key={tag.id} className={editingTag?.id === tag.id ? "settings-tag active" : "settings-tag"} onClick={() => openTagEditor(tag)}>
-                              <span>
-                                <strong>{tag.name}</strong>
-                                {aliasSummary(tag) && <em>{aliasSummary(tag)}</em>}
-                              </span>
-                              <b>{tag.use_count}</b>
-                            </button>
-                          ))}
-                          {visibleSettingsTags.length === 0 && <p className="muted mini">没有匹配的主题标签。</p>}
-                        </div>
-                      </div>
-                      <div className="settings-tag-editor">
-                        {editingTag ? (
-                          <div className="tag-editor-panel">
-                            <label>
-                              标签名
-                              <input value={tagDraft.name} onChange={(event) => setTagDraft({ ...tagDraft, name: event.target.value })} />
-                            </label>
-                            <label>
-                              别名
-                              <textarea value={tagDraft.aliases} onChange={(event) => setTagDraft({ ...tagDraft, aliases: event.target.value })} rows={2} placeholder="用分号或逗号分隔" />
-                              <span className="help-text">别名用于同义词归并和 AI 匹配已有标签，不会作为单独标签显示。</span>
-                            </label>
-                            <label>
-                              说明
-                              <textarea value={tagDraft.description} onChange={(event) => setTagDraft({ ...tagDraft, description: event.target.value })} rows={3} />
-                            </label>
-                            <div className="modal-actions">
-                              <button className="danger-button" onClick={() => removeTag(editingTag)}>
-                                <Trash2 size={18} />
-                                移除标签
-                              </button>
-                              <button className="primary-button" onClick={saveTagEdit}>
-                                <Save size={18} />
-                                保存标签
-                              </button>
-                            </div>
-                          </div>
-                        ) : (
-                          <p className="muted">选择一个主题标签后可编辑标签名、别名和说明。年份标签由系统自动维护。</p>
-                        )}
-                      </div>
-                    </div>
-                  </>
-                ) : settingsTab === "pdf_viewer" ? (
-                  <PdfViewerSettings onNotice={showToast} />
-                ) : settingsTab === "partitions" ? (
-                  <div className="library-settings">
-                    <h3>分区补查</h3>
-                    <p className="muted">查询 2025 中科院分区和 2026 新锐分区。缺少期刊名时，会使用当前模型配置从 PDF 首页提取；结果保存到论文记录，候选项进入详情页待确认区。</p>
-                    <fieldset className="partition-scope-options" disabled={partitionBatchStatus?.status === "running"}>
-                      <legend>查询范围</legend>
-                      <label>
-                        <input type="radio" name="partition-batch-scope" checked={partitionBatchScope === "all"} onChange={() => setPartitionBatchScope("all")} />
-                        <span><strong>全部文献</strong><small>重新查询库内每篇文献。</small></span>
-                      </label>
-                      <label>
-                        <input type="radio" name="partition-batch-scope" checked={partitionBatchScope === "unchecked"} onChange={() => setPartitionBatchScope("unchecked")} />
-                        <span><strong>仅查未查询或上次失败</strong><small>筛选分区检查时间为空的文献。</small></span>
-                      </label>
-                    </fieldset>
-                    {partitionBatchStatus?.status === "running" ? (
-                      <button className="danger-button wide partition-cancel-button" onClick={cancelPartitionLookup} disabled={partitionBatchStatus.cancel_requested}>
-                        <X size={18} />
-                        {partitionBatchStatus.cancel_requested ? "正在停止…" : "停止补查"}
-                      </button>
-                    ) : (
-                      <button className="primary-button wide" onClick={lookupAllPartitions}>
-                        <RefreshCw size={18} />
-                        {partitionBatchScope === "unchecked" ? "补查未查询或失败文献" : "补查全部文献"}
-                      </button>
-                    )}
-                    {partitionBatchStatus && partitionBatchStatus.status !== "idle" && (
-                      <div className="partition-batch-status">
-                        <p className="muted">
-                          {partitionBatchStatus.status === "running"
-                            ? partitionBatchStatus.cancel_requested ? "正在完成当前文献，随后停止。" : "正在补查："
-                            : partitionBatchStatus.status === "cancelled" ? "补查已停止：" : "上次补查完成："}
-                          {partitionBatchStatus.processed}/{partitionBatchStatus.total}，匹配 {partitionBatchStatus.matched}，未匹配 {partitionBatchStatus.unmatched}，失败 {partitionBatchStatus.failed}
-                        </p>
-                        {partitionBatchStatus.failed_items.length > 0 && (
-                          <details className="partition-failures">
-                            <summary>查看失败文献（{partitionBatchStatus.failed_items.length}）</summary>
-                            <ul>
-                              {partitionBatchStatus.failed_items.map((item, index) => (
-                                <li key={`${item.title}-${index}`}>
-                                  <strong>{item.title}</strong>
-                                  <span>{item.message}</span>
-                                </li>
-                              ))}
-                            </ul>
-                          </details>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                ) : (
-                  <div className="library-settings">
-                    <label>
-                      文件库位置
-                      <input value={state.library.path} readOnly />
-                    </label>
-                    <p className="muted">
-                      新导入、重链接和补充文件会集中存放在此目录；数据库只记录文件路径，不保存 PDF 内容。可以打开文件库查看文件。
-                    </p>
-                    <div className="library-actions">
-                      <button className="ghost-button" onClick={openLibraryFolder}>
-                        <FolderOpen size={17} />
-                        打开文件库
-                      </button>
-                    </div>
-                  </div>
-                )}
-              </section>
-            </div>
-          </div>
-        </div>
-      )}
+      <SettingsModal
+        open={showConfig}
+        settingsTab={settingsTab}
+        onSelectTab={openSettings}
+        onClose={() => setShowConfig(false)}
+        preferences={preferences}
+        onUpdatePreferences={updatePreferences}
+        savedConfig={savedConfig}
+        onSavedConfig={applySavedModelConfig}
+        topicTags={topicTags}
+        onCreateTag={createTagFromSettings}
+        onUpdateTag={updateTagFromSettings}
+        onRemoveTag={removeTagFromSettings}
+        partitionBatchScope={partitionBatchScope}
+        onChangePartitionBatchScope={setPartitionBatchScope}
+        partitionBatchStatus={partitionBatchStatus}
+        onLookupAllPartitions={lookupAllPartitions}
+        onCancelPartitionLookup={cancelPartitionLookup}
+        libraryPath={state.library.path}
+        libraryMigrating={libraryMigrating}
+        onOpenLibraryFolder={openLibraryFolder}
+        onMigrateLibrary={migrateLibrary}
+        onNotice={showToast}
+      />
     </div>
   );
 }

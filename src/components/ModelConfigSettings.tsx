@@ -50,6 +50,21 @@ type Notice = { status: "running" | "success" | "error"; message: string };
 
 const emptyConfiguration = (): ModelConfigState => ({ version: 2, active_profile_id: null, profiles: [] });
 
+function profileEquals(left: ModelProfile | null | undefined, right: ModelProfile | null | undefined): boolean {
+  if (left === right) return true;
+  if (!left || !right) return false;
+  return (
+    left.id === right.id &&
+    left.name === right.name &&
+    left.kind === right.kind &&
+    left.provider === right.provider &&
+    left.model === right.model &&
+    left.base_url === right.base_url &&
+    left.api_key === right.api_key &&
+    Boolean(left.api_key_configured) === Boolean(right.api_key_configured)
+  );
+}
+
 function newProfile(kind: ModelProfile["kind"], provider = "openai"): ModelProfile {
   const api = kind === "api";
   return {
@@ -97,10 +112,16 @@ export function ModelConfigSettings({
 
   const selected = value.profiles.find((profile) => profile.id === selectedId) ?? null;
   const selectedSaved = savedValue.profiles.find((profile) => profile.id === selectedId) ?? null;
-  const selectedDirty = JSON.stringify(selected) !== JSON.stringify(selectedSaved);
-  const hasDirtyProfiles = value.profiles.some((profile) =>
-    JSON.stringify(profile) !== JSON.stringify(savedValue.profiles.find((saved) => saved.id === profile.id) ?? null),
-  ) || value.profiles.length !== savedValue.profiles.length || value.active_profile_id !== savedValue.active_profile_id;
+  const selectedDirty = !profileEquals(selected, selectedSaved);
+  const hasDirtyProfiles = useMemo(
+    () =>
+      value.profiles.length !== savedValue.profiles.length ||
+      value.active_profile_id !== savedValue.active_profile_id ||
+      value.profiles.some(
+        (profile) => !profileEquals(profile, savedValue.profiles.find((saved) => saved.id === profile.id) ?? null),
+      ),
+    [value, savedValue],
+  );
   const providerName = providers.find((provider) => provider.id === selected?.provider)?.name
     ?? (selected?.kind === "api" ? "OpenAI 兼容接口" : selected?.provider ?? "订阅服务商");
   const loginPrompt = [...loginEvents].reverse().find((event) => event.type === "prompt") ?? null;
