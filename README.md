@@ -26,7 +26,8 @@
 ### 环境要求
 
 - **Python 3.10+**（唯一必需项；仓库已自带构建好的前端 `frontend/dist`，普通使用无需 Node.js）
-- **Node.js 22.19.0+**（可选：仅在使用 ChatGPT / Claude / Copilot 订阅登录或修改前端源码时需要）
+  - **未安装 Python？** 前往官网下载安装：<https://www.python.org/downloads/>（推荐 Python 3.12），安装界面底部务必勾选 **`Add python.exe to PATH`**；或直接在 PowerShell 运行 `winget install Python.Python.3.12`。安装完成后再双击 **`一键安装并启动.bat`**。
+- **Node.js 22.19.0+**（可选：仅在使用 ChatGPT / Claude / Copilot 订阅登录或修改前端源码时需要，官网 <https://nodejs.org/>）
 
 ### 方式一：双击一键安装并启动（Windows 推荐）
 
