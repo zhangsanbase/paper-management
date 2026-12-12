@@ -472,7 +472,7 @@ def test_approve_suggestion_creates_tag_with_empty_description(tmp_path, monkeyp
     assert tag["description"] == ""
 
 
-def test_ai_prompt_uses_tag_names_without_aliases_and_requires_english_suggestions() -> None:
+def test_ai_prompt_includes_tag_aliases_and_requires_english_suggestions() -> None:
     messages = build_ai_prompt(
         "paper.pdf",
         "first page",
@@ -488,7 +488,8 @@ def test_ai_prompt_uses_tag_names_without_aliases_and_requires_english_suggestio
     )
     payload = json.loads(messages[1]["content"])
 
-    assert "name 是唯一可用于匹配的正式标签名" in messages[0]["content"]
+    assert "已有标签中的 name 是正式标签名" in messages[0]["content"]
+    assert "结合 aliases" in messages[0]["content"]
     assert "必须使用简洁英文研究主题标签" in messages[0]["content"]
     assert "中文题名 title_zh" in messages[0]["content"]
     assert payload["required_json_schema"]["title_zh"] == "string|null"
@@ -496,6 +497,7 @@ def test_ai_prompt_uses_tag_names_without_aliases_and_requires_english_suggestio
     assert payload["existing_tags"][0] == {
         "id": "t1",
         "name": "Prussian blue analogues",
+        "aliases": ["PBA", "普鲁士蓝类似物"],
         "description": "",
         "use_count": 3,
     }

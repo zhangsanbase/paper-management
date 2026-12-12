@@ -4,13 +4,23 @@ from typing import Any
 
 from fastapi import APIRouter, FastAPI
 
+from backend.models import LibrarySettingsUpdate
 from backend.runtime import ApplicationRuntime
+
 
 def register(app: FastAPI, runtime: ApplicationRuntime) -> None:
     router = APIRouter()
 
     @router.get("/api/library")
     def get_library() -> dict[str, str]:
+        return runtime.library_status()
+
+    @router.put("/api/library")
+    def update_library(payload: LibrarySettingsUpdate) -> dict[str, str]:
+        try:
+            runtime.write_library_import_mode(payload.import_mode)
+        except ValueError as exc:
+            raise runtime.HTTPException(status_code=400, detail=str(exc)) from exc
         return runtime.library_status()
 
     @router.post("/api/library/open")
@@ -25,6 +35,5 @@ def register(app: FastAPI, runtime: ApplicationRuntime) -> None:
         if result.get("status") == "conflict":
             return runtime.JSONResponse(status_code=409, content=result["conflict"])
         return result
-
 
     app.include_router(router)

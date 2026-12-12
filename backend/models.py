@@ -69,5 +69,17 @@ class AssignTagsRequest(BaseModel):
     tag_ids: list[str]
 
 
+class TagMergeRequest(BaseModel):
+    target_tag_id: str
+
+
+class SuggestionAliasRequest(BaseModel):
+    target_tag_id: str
+
+
 class FileConflictResolve(BaseModel):
     action: str
+
+
+class LibrarySettingsUpdate(BaseModel):
+    import_mode: Literal["move", "copy"]

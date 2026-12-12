@@ -1,5 +1,5 @@
 import { memo } from "react";
-import { AlertTriangle, BookOpen, Calendar, FolderSearch, Search, X } from "lucide-react";
+import { AlertTriangle, BookOpen, FolderSearch, Search, X } from "lucide-react";
 import type { TagItem } from "../types";
 
 type SidebarProps = {
@@ -120,6 +120,9 @@ export const Sidebar = memo(function Sidebar({
 
       <div className="sidebar-section-header">
         <span>年份</span>
+        {yearTags.length > 0 && (
+          <span className="sidebar-section-meta">{yearTags.length} 个年份</span>
+        )}
       </div>
       <div className="tag-list year-list">
         {yearTags.length === 0 ? (
@@ -127,14 +130,14 @@ export const Sidebar = memo(function Sidebar({
         ) : (
           yearTags.map((tag) => (
             <button
+              type="button"
               key={tag.id}
               className={selectedTagIds.includes(tag.id) ? "tag-filter year active" : "tag-filter year"}
               onClick={() => onToggleTagFilter(tag.id)}
               aria-pressed={selectedTagIds.includes(tag.id)}
               title={tag.description || tag.name}
             >
-              <Calendar size={13} />
-              <span>{tag.name}</span>
+              <span className="year-chip-label">{tag.name}</span>
               <b>{tag.use_count}</b>
             </button>
           ))

@@ -11,6 +11,80 @@ from backend.runtime import ApplicationRuntime
 from backend.services import pdf_viewer
 
 
+def _trash_library_files(
+    conn: Any,
+    runtime: ApplicationRuntime,
+    stored_paths: list[str],
+    *,
+    exclude_paper_id: str | None = None,
+    exclude_attachment_id: str | None = None,
+    unlink_hint: str = "可取消勾选，只移除记录",
+) -> tuple[list[str], list[str]]:
+    """Validate that files live inside the library and are unreferenced elsewhere before trashing them."""
+    library_root = runtime.LIBRARY_DIR.resolve()
+    paths: dict[str, Path] = {}
+    for stored_path in stored_paths:
+        path = runtime.resolve_stored_path(stored_path)
+        if path is None:
+            raise runtime.HTTPException(status_code=409, detail=f"文件路径无效；{unlink_hint}")
+        try:
+            resolved = path.resolve()
+            resolved.relative_to(library_root)
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise runtime.HTTPException(
+                status_code=409,
+                detail=f"文件不在文献库中，未删除任何文件：{path}。{unlink_hint}",
+            ) from exc
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise runtime.HTTPException(status_code=409, detail=f"文件路径不是普通文件：{path}")
+        paths[runtime.os.path.normcase(str(resolved))] = path
+
+    references = conn.execute(
+        """
+        SELECT 'paper' AS kind, id AS ref_id, id AS paper_id, file_path FROM papers
+        UNION ALL
+        SELECT 'attachment' AS kind, id AS ref_id, paper_id, file_path FROM paper_attachments
+        """
+    ).fetchall()
+    for reference in references:
+        if exclude_paper_id and reference["paper_id"] == exclude_paper_id:
+            continue
+        if exclude_attachment_id and reference["kind"] == "attachment" and reference["ref_id"] == exclude_attachment_id:
+            continue
+        other_path = runtime.resolve_stored_path(reference["file_path"])
+        if other_path is None:
+            continue
+        try:
+            other_key = runtime.os.path.normcase(str(other_path.resolve()))
+        except (OSError, RuntimeError):
+            continue
+        if other_key in paths:
+            raise runtime.HTTPException(
+                status_code=409,
+                detail=f"文件还被其他文献关联，未删除任何文件：{other_path}",
+            )
+
+    moved_files: list[str] = []
+    missing_files: list[str] = []
+    for path in paths.values():
+        if not path.exists():
+            missing_files.append(str(path))
+            continue
+        try:
+            runtime.send2trash(str(path))
+        except OSError as exc:
+            moved = "、".join(runtime.Path(value).name for value in moved_files) or "无"
+            raise runtime.HTTPException(
+                status_code=500,
+                detail=(
+                    f"移入回收站失败：{path.name}（{exc}）。已移入：{moved}；"
+                    "文献记录仍保留，可检查后重试"
+                ),
+            ) from exc
+        moved_files.append(str(path))
+    return moved_files, missing_files
+
+
 def register(app: FastAPI, runtime: ApplicationRuntime) -> None:
     router = APIRouter()
 
@@ -202,63 +276,13 @@ def register(app: FastAPI, runtime: ApplicationRuntime) -> None:
                         "SELECT file_path FROM paper_attachments WHERE paper_id = ?", (paper_id,)
                     ).fetchall()
                 )
-                library_root = runtime.LIBRARY_DIR.resolve()
-                paths: dict[str, Path] = {}
-                for stored_path in stored_paths:
-                    path = runtime.resolve_stored_path(stored_path)
-                    if path is None:
-                        raise runtime.HTTPException(status_code=409, detail="文件路径无效；可取消勾选，只移除文献记录")
-                    try:
-                        resolved = path.resolve()
-                        resolved.relative_to(library_root)
-                    except (OSError, RuntimeError, ValueError) as exc:
-                        raise runtime.HTTPException(
-                            status_code=409,
-                            detail=f"文件不在文献库中，未删除任何文件：{path}。可取消勾选，只移除记录",
-                        ) from exc
-                    if path.is_symlink() or (path.exists() and not path.is_file()):
-                        raise runtime.HTTPException(status_code=409, detail=f"文件路径不是普通文件：{path}")
-                    paths[runtime.os.path.normcase(str(resolved))] = path
-
-                references = conn.execute(
-                    """
-                    SELECT id AS paper_id, file_path FROM papers
-                    UNION ALL
-                    SELECT paper_id, file_path FROM paper_attachments
-                    """
-                ).fetchall()
-                for reference in references:
-                    if reference["paper_id"] == paper_id:
-                        continue
-                    other_path = runtime.resolve_stored_path(reference["file_path"])
-                    if other_path is None:
-                        continue
-                    try:
-                        other_key = runtime.os.path.normcase(str(other_path.resolve()))
-                    except (OSError, RuntimeError):
-                        continue
-                    if other_key in paths:
-                        raise runtime.HTTPException(
-                            status_code=409,
-                            detail=f"文件还被其他文献关联，未删除任何文件：{other_path}",
-                        )
-
-                for path in paths.values():
-                    if not path.exists():
-                        missing_files.append(str(path))
-                        continue
-                    try:
-                        runtime.send2trash(str(path))
-                    except OSError as exc:
-                        moved = "、".join(runtime.Path(value).name for value in moved_files) or "无"
-                        raise runtime.HTTPException(
-                            status_code=500,
-                            detail=(
-                                f"移入回收站失败：{path.name}（{exc}）。已移入：{moved}；"
-                                "文献记录仍保留，可检查后重试"
-                            ),
-                        ) from exc
-                    moved_files.append(str(path))
+                moved_files, missing_files = _trash_library_files(
+                    conn,
+                    runtime,
+                    stored_paths,
+                    exclude_paper_id=paper_id,
+                    unlink_hint="可取消勾选，只移除文献记录",
+                )
             affected_tag_ids = [
                 str(tag_row["tag_id"])
                 for tag_row in conn.execute("SELECT tag_id FROM paper_tags WHERE paper_id = ?", (paper_id,)).fetchall()
@@ -334,7 +358,7 @@ def register(app: FastAPI, runtime: ApplicationRuntime) -> None:
                         operation="set_main",
                     )
                     return runtime.JSONResponse(status_code=409, content=conflict)
-                path = runtime.move_file_to_target(path, target)
+                path = runtime.transfer_file_to_target(path, target)
             runtime.update_paper_file_path(conn, paper_id, path)
             updated = conn.execute("SELECT * FROM papers WHERE id = ?", (paper_id,)).fetchone()
             return runtime.row_to_paper(updated, conn)
@@ -372,13 +396,62 @@ def register(app: FastAPI, runtime: ApplicationRuntime) -> None:
                     raise runtime.HTTPException(status_code=409, detail="这个文件已经在文献管理器中存在")
                 operations.append((source, final_path))
             for source, final_path in operations:
-                final_path = runtime.move_file_to_target(source, final_path)
+                final_path = runtime.transfer_file_to_target(source, final_path)
                 runtime.insert_attachment(conn, paper_id, final_path)
             row = conn.execute("SELECT * FROM papers WHERE id = ?", (paper_id,)).fetchone()
             return runtime.row_to_paper(row, conn)
 
+    @router.post("/api/papers/{paper_id}/attachments/{attachment_id}/relink")
+    async def relink_paper_attachment(paper_id: str, attachment_id: str) -> Any:
+        with runtime.connect() as conn:
+            paper = conn.execute("SELECT * FROM papers WHERE id = ?", (paper_id,)).fetchone()
+            if not paper:
+                raise runtime.HTTPException(status_code=404, detail="文献不存在")
+            attachment = conn.execute(
+                "SELECT * FROM paper_attachments WHERE id = ? AND paper_id = ?",
+                (attachment_id, paper_id),
+            ).fetchone()
+            if not attachment:
+                raise runtime.HTTPException(status_code=404, detail="补充文件关联不存在")
+        selected = await asyncio.to_thread(runtime.choose_attachment_files)
+        files = [file for file in selected if file]
+        if not files:
+            raise runtime.HTTPException(status_code=400, detail="未选择补充文件")
+        path = runtime.Path(files[0]).resolve()
+        if not path.exists() or not path.is_file():
+            raise runtime.HTTPException(status_code=404, detail="选择的补充文件不存在")
+        with runtime.connect() as conn:
+            duplicate = conn.execute(
+                "SELECT id FROM paper_attachments WHERE (file_path = ? OR file_path = ?) AND id <> ?",
+                (runtime.to_stored_path(path), str(path), attachment_id),
+            ).fetchone()
+            if duplicate:
+                raise runtime.HTTPException(status_code=409, detail="这个文件已经关联为补充文件")
+            paper = conn.execute("SELECT title FROM papers WHERE id = ?", (paper_id,)).fetchone()
+            target = runtime.library_target_for_attachment(path, paper["title"] if paper else None)
+            if target and not runtime._same_path(path, target):
+                if target.exists() or runtime.path_in_library(conn, target, exclude_attachment_id=attachment_id):
+                    conflict = runtime.create_file_conflict(
+                        conn,
+                        paper_id=paper_id,
+                        kind="attachment",
+                        source_path=path,
+                        target_path=target,
+                        operation="relink_attachment",
+                        attachment_id=attachment_id,
+                    )
+                    return runtime.JSONResponse(status_code=409, content=conflict)
+                path = runtime.transfer_file_to_target(path, target)
+            runtime.update_attachment_file_path(conn, attachment_id, path)
+            updated = conn.execute("SELECT * FROM papers WHERE id = ?", (paper_id,)).fetchone()
+            return runtime.row_to_paper(updated, conn)
+
     @router.delete("/api/papers/{paper_id}/attachments/{attachment_id}")
-    def remove_paper_attachment(paper_id: str, attachment_id: str) -> dict[str, Any]:
+    def remove_paper_attachment(
+        paper_id: str,
+        attachment_id: str,
+        delete_local_files: bool = False,
+    ) -> dict[str, Any]:
         with runtime.connect() as conn:
             attachment = conn.execute(
                 "SELECT * FROM paper_attachments WHERE id = ? AND paper_id = ?",
@@ -386,6 +459,14 @@ def register(app: FastAPI, runtime: ApplicationRuntime) -> None:
             ).fetchone()
             if not attachment:
                 raise runtime.HTTPException(status_code=404, detail="补充文件关联不存在")
+            if delete_local_files:
+                _trash_library_files(
+                    conn,
+                    runtime,
+                    [attachment["file_path"]],
+                    exclude_attachment_id=attachment_id,
+                    unlink_hint="可取消勾选，只移除关联记录",
+                )
             conn.execute("DELETE FROM paper_attachments WHERE id = ?", (attachment_id,))
             row = conn.execute("SELECT * FROM papers WHERE id = ?", (paper_id,)).fetchone()
             return runtime.row_to_paper(row, conn)

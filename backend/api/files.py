@@ -54,7 +54,7 @@ def register(app: FastAPI, runtime: ApplicationRuntime) -> None:
                     raise runtime.HTTPException(status_code=409, detail="该文件已在文献管理器中存在")
                 if kind == "main":
                     runtime.update_paper_file_path(conn, paper_id, target)
-                elif operation == "migrate_attachment" and attachment_id:
+                elif operation in {"migrate_attachment", "relink_attachment"} and attachment_id:
                     runtime.update_attachment_file_path(conn, attachment_id, target)
                 else:
                     runtime.insert_attachment(conn, paper_id, target)
@@ -72,10 +72,10 @@ def register(app: FastAPI, runtime: ApplicationRuntime) -> None:
                     exclude_paper_id=paper_id if kind == "main" else None,
                     exclude_attachment_id=attachment_id,
                 )
-                numbered = runtime.move_file_to_target(source, numbered)
+                numbered = runtime.transfer_file_to_target(source, numbered)
                 if kind == "main":
                     runtime.update_paper_file_path(conn, paper_id, numbered)
-                elif operation == "migrate_attachment" and attachment_id:
+                elif operation in {"migrate_attachment", "relink_attachment"} and attachment_id:
                     runtime.update_attachment_file_path(conn, attachment_id, numbered)
                 else:
                     runtime.insert_attachment(conn, paper_id, numbered)

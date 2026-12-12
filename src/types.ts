@@ -40,6 +40,7 @@ export type PaperAttachment = {
   created_at: string;
   updated_at: string;
   exists: boolean;
+  file_size?: number | null;
 };
 
 export type Paper = {
@@ -104,8 +105,11 @@ export type PdfViewerState = {
   warning: string | null;
 };
 
+export type LibraryImportMode = "move" | "copy";
+
 export type LibraryInfo = {
   path: string;
+  import_mode: LibraryImportMode;
 };
 
 export type SortMode = "imported_desc" | "year_desc" | "year_asc";
@@ -117,11 +121,14 @@ export type Toast = {
 
 export type SettingsTab = "general" | "model_configs" | "tags" | "partitions" | "pdf_viewer" | "library";
 
+export type ThemeMode = "light" | "dark" | "system";
+
 export type UserPreferences = {
+  theme: ThemeMode;
   defaultSort: SortMode;
   defaultShowTitleTranslation: boolean;
   compactListDensity: boolean;
-  confirmBeforeDiscardDraft: boolean;
+  autoStashDrafts: boolean;
 };
 
 export type PaperStatusSummary = {
@@ -158,6 +165,12 @@ export type AddTagDialog = {
 
 export type RemovePaperDialog = {
   paper: Paper;
+  deleteLocalFiles: boolean;
+};
+
+export type RemoveAttachmentDialog = {
+  paper: Paper;
+  attachment: PaperAttachment;
   deleteLocalFiles: boolean;
 };
 

@@ -1,14 +1,46 @@
 from __future__ import annotations
 
+import json
 import shutil
 import sqlite3
+import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 
+ImportMode = Literal["move", "copy"]
 FileConflictStore = dict[str, dict[str, Any]]
+
+
+def read_import_mode(settings_path: Path) -> ImportMode:
+    if not settings_path.exists():
+        return "move"
+    try:
+        data = json.loads(settings_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "move"
+    mode = data.get("import_mode") if isinstance(data, dict) else None
+    return mode if mode in ("move", "copy") else "move"
+
+
+def save_import_mode(settings_path: Path, mode: ImportMode) -> ImportMode:
+    if mode not in ("move", "copy"):
+        raise ValueError("入库方式无效，仅支持 move 或 copy。")
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=settings_path.parent, prefix=".library_settings-", suffix=".tmp", delete=False,
+        ) as temporary_file:
+            temporary_path = Path(temporary_file.name)
+            temporary_file.write(json.dumps({"import_mode": mode}, ensure_ascii=False, indent=2) + "\n")
+        temporary_path.replace(settings_path)
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+    return mode
 
 
 def resolved_base(path_base: Path) -> Path:
@@ -141,12 +173,19 @@ def library_target_for_attachment(
     return ensure_library_dir(library_dir) / f"{stem}{suffix}"
 
 
-def move_file_to_target(source: Path, target: Path) -> Path:
+def transfer_file_to_target(source: Path, target: Path, *, mode: ImportMode = "move") -> Path:
     if same_path(source, target):
         return source
     target.parent.mkdir(parents=True, exist_ok=True)
-    shutil.move(str(source), str(target))
+    if mode == "copy":
+        shutil.copy2(str(source), str(target))
+    else:
+        shutil.move(str(source), str(target))
     return target
+
+
+def move_file_to_target(source: Path, target: Path) -> Path:
+    return transfer_file_to_target(source, target, mode="move")
 
 
 def cleanup_file_conflicts(

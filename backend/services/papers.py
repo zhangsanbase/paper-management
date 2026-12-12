@@ -160,12 +160,26 @@ async def process_paper(runtime: ApplicationRuntime, paper_id: str, rename_after
             if not conn.execute("SELECT 1 FROM papers WHERE id = ?", (paper_id,)).fetchone():
                 return
             valid_tag_ids = {tag["id"] for tag in runtime.get_topic_tags(conn)}
+            current_topic_ids = {
+                str(r["tag_id"])
+                for r in conn.execute(
+                    """
+                    SELECT pt.tag_id FROM paper_tags pt
+                    JOIN tags t ON t.id = pt.tag_id
+                    WHERE pt.paper_id = ? AND t.kind = 'topic'
+                    """,
+                    (paper_id,),
+                ).fetchall()
+            }
+            available_slots = max(0, 5 - len(current_topic_ids))
             existing_tag_ids = [
                 tag_id
                 for tag_id in ai_data.get("existing_tag_ids", [])
-                if isinstance(tag_id, str) and tag_id in valid_tag_ids
-            ][:5]
-            runtime.assign_tags(conn, paper_id, existing_tag_ids)
+                if isinstance(tag_id, str) and tag_id in valid_tag_ids and tag_id not in current_topic_ids
+            ][:available_slots]
+            if existing_tag_ids:
+                runtime.assign_tags(conn, paper_id, existing_tag_ids)
+                current_topic_ids.update(existing_tag_ids)
             conn.execute("DELETE FROM tag_suggestions WHERE paper_id = ? AND status = 'pending'", (paper_id,))
             for suggestion in ai_data.get("new_tag_suggestions", [])[:3]:
                 if not isinstance(suggestion, dict):
@@ -176,7 +190,9 @@ async def process_paper(runtime: ApplicationRuntime, paper_id: str, rename_after
                     continue
                 similar = runtime.find_similar_tag(conn, name)
                 if similar:
-                    runtime.assign_tags(conn, paper_id, [similar])
+                    if similar not in current_topic_ids and len(current_topic_ids) < 5:
+                        runtime.assign_tags(conn, paper_id, [similar])
+                        current_topic_ids.add(similar)
                     continue
                 if runtime.is_method_tag(name):
                     continue

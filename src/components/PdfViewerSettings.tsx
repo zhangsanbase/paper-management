@@ -86,7 +86,7 @@ export function PdfViewerSettings({ onNotice }: Props) {
           <label className="apple-setting-row interactive">
             <div className="apple-setting-copy">
               <strong>系统默认程序</strong>
-              <span>交由操作系统当前关联的默认应用打开主 PDF 与 PDF 补充文件。</span>
+              <span>交由操作系统默认应用打开主 PDF 与 `.pdf` 补充文件；Excel、压缩包等非 PDF 补充文件始终使用系统默认程序打开。</span>
             </div>
             <input
               type="radio"

@@ -241,6 +241,14 @@ def row_to_attachment(
     resolve_stored_path: Callable[[str | Path | None], Path | None],
 ) -> dict[str, Any]:
     path = resolve_stored_path(row["file_path"])
+    exists = bool(path and path.exists())
+    file_size: int | None = None
+    if exists and path is not None:
+        try:
+            if path.is_file():
+                file_size = path.stat().st_size
+        except OSError:
+            file_size = None
     return {
         "id": row["id"],
         "paper_id": row["paper_id"],
@@ -249,7 +257,8 @@ def row_to_attachment(
         "kind": row["kind"],
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
-        "exists": bool(path and path.exists()),
+        "exists": exists,
+        "file_size": file_size,
     }
 
 

@@ -1,5 +1,5 @@
 import { memo } from "react";
-import { CheckCircle2, FilePlus2, Languages, RefreshCw, Search, Sparkles, Tags, X } from "lucide-react";
+import { CheckCircle2, FilePlus2, Languages, Paperclip, RefreshCw, Search, Sparkles, Tags, X } from "lucide-react";
 import type { Paper, SortMode } from "../types";
 import { compactList, statusText } from "../utils";
 
@@ -16,7 +16,7 @@ type PaperListProps = {
   hasActiveFilter: boolean;
   hasActiveModel: boolean;
   compactDensity: boolean;
-  dirtyPaperId: string | null;
+  dirtyPaperIds: Set<string>;
   onSelectPaper: (paperId: string) => void;
   onOpenPaper: (paper: Paper) => void;
   onContextMenu: (event: React.MouseEvent, paper: Paper) => void;
@@ -37,7 +37,7 @@ export const PaperList = memo(function PaperList({
   hasActiveFilter,
   hasActiveModel,
   compactDensity,
-  dirtyPaperId,
+  dirtyPaperIds,
   onSelectPaper,
   onOpenPaper,
   onContextMenu,
@@ -157,7 +157,8 @@ export const PaperList = memo(function PaperList({
           papers.map((paper) => {
             const isSelected = selectedPaper?.id === paper.id;
             const isIncomplete = paper.tag_suggestions.length > 0 || paper.partition_suggestions.length > 0;
-            const isDirty = dirtyPaperId === paper.id;
+            const isDirty = dirtyPaperIds.has(paper.id);
+            const attachmentsCount = paper.attachments?.length ?? 0;
             return (
               <article
                 key={paper.id}
@@ -183,6 +184,12 @@ export const PaperList = memo(function PaperList({
                       <span className={tag.kind} key={tag.id}>{tag.name}</span>
                     ))}
                     {!paper.tags.some((tag) => tag.kind === "topic") && <span className="muted-chip">无主题标签</span>}
+                    {attachmentsCount > 0 && (
+                      <span className="attachment-chip" title={`已关联 ${attachmentsCount} 个补充文件`}>
+                        <Paperclip size={11} />
+                        补充 {attachmentsCount}
+                      </span>
+                    )}
                   </div>
                 </div>
                 <div className="paper-status-stack">

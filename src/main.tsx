@@ -1,12 +1,14 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { FilePlus2, Loader2, RefreshCw, Settings } from "lucide-react";
+import { FilePlus2, Loader2, Moon, RefreshCw, Settings, Sun } from "lucide-react";
 import "./styles.css";
 import type {
   AddTagDialog,
   AppState,
   ConflictResolveResult,
   FileConflict,
+  LibraryImportMode,
+  LibraryInfo,
   ModelConfigState,
   Paper,
   PaperAttachment,
@@ -15,6 +17,7 @@ import type {
   PartitionBatchScope,
   PartitionBatchStatus,
   PartitionSuggestion,
+  RemoveAttachmentDialog,
   RemovePaperDialog,
   SettingsTab,
   SortMode,
@@ -27,12 +30,16 @@ import { api, isFileConflict } from "./api/client";
 import {
   isPaperDraftEqual,
   loadPreferences,
+  mergeDraftWithServer,
   paperSearchHaystack,
+  resolveTheme,
   savePreferences,
   splitTextList,
   tagMatchesQuery
 } from "./utils";
-import { DetailActionRail, DetailPane } from "./components/PaperDetails";
+
+document.documentElement.dataset.theme = resolveTheme(loadPreferences().theme);
+import { DetailPane } from "./components/PaperDetails";
 import { Sidebar } from "./components/Sidebar";
 import { PaperList } from "./components/PaperList";
 import { SettingsModal } from "./components/SettingsModal";
@@ -46,7 +53,7 @@ const emptyState: AppState = {
   papers: [],
   tags: [],
   config: { version: 2, active_profile_id: null, profiles: [] },
-  library: { path: "" },
+  library: { path: "", import_mode: "move" },
   counts: { all: 0, unclassified: 0, failed: 0, pending_suggestions: 0 }
 };
 
@@ -82,31 +89,6 @@ function isPaper(value: ConflictResolveResult): value is Paper {
   return typeof value === "object" && value !== null && "id" in value && "file_path" in value;
 }
 
-function mergeServerMetaIntoDraft(draft: Paper, serverPaper: Paper): Paper {
-  return {
-    ...draft,
-    file_path: serverPaper.file_path,
-    file_name: serverPaper.file_name,
-    file_size: serverPaper.file_size,
-    modified_at: serverPaper.modified_at,
-    cas_partition_2025: serverPaper.cas_partition_2025,
-    cas_top_2025: serverPaper.cas_top_2025,
-    newcomer_partitions_2026: serverPaper.newcomer_partitions_2026,
-    partition_checked_at: serverPaper.partition_checked_at,
-    status: serverPaper.status,
-    error: serverPaper.error,
-    metadata_confidence: serverPaper.metadata_confidence,
-    tags_confidence: serverPaper.tags_confidence,
-    updated_at: serverPaper.updated_at,
-    tags: serverPaper.tags,
-    tag_suggestions: serverPaper.tag_suggestions,
-    partition_suggestions: serverPaper.partition_suggestions,
-    confirmed_partition_labels: serverPaper.confirmed_partition_labels,
-    attachments: serverPaper.attachments,
-    exists: serverPaper.exists
-  };
-}
-
 function App() {
   const [preferences, setPreferences] = useState<UserPreferences>(() => loadPreferences());
   const [state, setState] = useState<AppState>(emptyState);
@@ -115,7 +97,7 @@ function App() {
   const [sortOrder, setSortOrder] = useState<SortMode>(() => loadPreferences().defaultSort);
   const [query, setQuery] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [draftPaper, setDraftPaper] = useState<Paper | null>(null);
+  const [stashedDrafts, setStashedDrafts] = useState<Record<string, { draft: Paper; base: Paper }>>({});
   const [busy, setBusy] = useState(false);
   const [toast, setToast] = useState<Toast | null>(null);
   const [showConfig, setShowConfig] = useState(false);
@@ -127,14 +109,18 @@ function App() {
   const [partitionBatchStatus, setPartitionBatchStatus] = useState<PartitionBatchStatus | null>(null);
   const [partitionBatchScope, setPartitionBatchScope] = useState<PartitionBatchScope>("all");
   const [libraryMigrating, setLibraryMigrating] = useState(false);
+  const [librarySaving, setLibrarySaving] = useState(false);
   const [showTitleTranslation, setShowTitleTranslation] = useState(() => loadPreferences().defaultShowTitleTranslation);
   const [recentTagPick, setRecentTagPick] = useState<{ paperId: string; tagId: string; mode: "select" | "unselect" } | null>(null);
   const [paperContextMenu, setPaperContextMenu] = useState<PaperContextMenu | null>(null);
   const [addTagDialog, setAddTagDialog] = useState<AddTagDialog | null>(null);
   const [removePaperDialog, setRemovePaperDialog] = useState<RemovePaperDialog | null>(null);
+  const [removeAttachmentDialog, setRemoveAttachmentDialog] = useState<RemoveAttachmentDialog | null>(null);
   const [tagSubmitting, setTagSubmitting] = useState(false);
   const [paperRemoving, setPaperRemoving] = useState(false);
+  const [attachmentRemoving, setAttachmentRemoving] = useState(false);
   const [removePaperError, setRemovePaperError] = useState<string | null>(null);
+  const [removeAttachmentError, setRemoveAttachmentError] = useState<string | null>(null);
   const [fileConflict, setFileConflict] = useState<FileConflict | null>(null);
 
   const selectedPaper = useMemo(
@@ -142,26 +128,68 @@ function App() {
     [selectedId, state.papers]
   );
 
-  const isPaperDirty = useMemo(
-    () => Boolean(draftPaper && selectedPaper && draftPaper.id === selectedPaper.id && !isPaperDraftEqual(draftPaper, selectedPaper)),
-    [draftPaper, selectedPaper]
+  const dirtyPaperIds = useMemo(
+    () => new Set(Object.keys(stashedDrafts)),
+    [stashedDrafts]
   );
 
+  const draftPaper = useMemo(() => {
+    if (!selectedPaper) return null;
+    const entry = stashedDrafts[selectedPaper.id];
+    if (!entry) return selectedPaper;
+    return mergeDraftWithServer(entry.draft, entry.base, selectedPaper).draft;
+  }, [selectedPaper, stashedDrafts]);
+
+  const isPaperDirty = Boolean(selectedPaper && stashedDrafts[selectedPaper.id]);
+
   useEffect(() => {
-    if (!selectedPaper) {
-      setDraftPaper(null);
-      return;
-    }
-    setDraftPaper((current) => {
-      if (!current || current.id !== selectedPaper.id) {
-        return selectedPaper;
+    setStashedDrafts((current) => {
+      const entries = Object.entries(current);
+      if (entries.length === 0) return current;
+      const byId = new Map(state.papers.map((paper) => [paper.id, paper]));
+      let changed = false;
+      const next: Record<string, { draft: Paper; base: Paper }> = {};
+      for (const [paperId, entry] of entries) {
+        const serverPaper = byId.get(paperId);
+        if (!serverPaper) {
+          next[paperId] = entry;
+          continue;
+        }
+        const merged = mergeDraftWithServer(entry.draft, entry.base, serverPaper);
+        if (merged.dirty) {
+          if (merged.draft !== entry.draft || merged.base !== entry.base) changed = true;
+          next[paperId] = { draft: merged.draft, base: merged.base };
+        } else {
+          changed = true;
+        }
       }
-      if (isPaperDraftEqual(current, selectedPaper)) {
-        return selectedPaper;
-      }
-      return mergeServerMetaIntoDraft(current, selectedPaper);
+      return changed ? next : current;
     });
-  }, [selectedPaper]);
+  }, [state.papers]);
+
+  useEffect(() => {
+    if (dirtyPaperIds.size === 0) return;
+    function warnOnClose(event: BeforeUnloadEvent) {
+      event.preventDefault();
+    }
+    window.addEventListener("beforeunload", warnOnClose);
+    return () => window.removeEventListener("beforeunload", warnOnClose);
+  }, [dirtyPaperIds.size]);
+
+  const handleDraftChange = useCallback((nextPaper: Paper) => {
+    setStashedDrafts((current) => {
+      const existing = current[nextPaper.id];
+      const serverPaper = state.papers.find((paper) => paper.id === nextPaper.id);
+      const base = existing?.base ?? serverPaper ?? nextPaper;
+      if (isPaperDraftEqual(nextPaper, base)) {
+        if (!existing) return current;
+        const next = { ...current };
+        delete next[nextPaper.id];
+        return next;
+      }
+      return { ...current, [nextPaper.id]: { draft: nextPaper, base } };
+    });
+  }, [state.papers]);
 
   const yearTags = useMemo(() => state.tags.filter((tag) => tag.kind === "year"), [state.tags]);
   const topicTags = useMemo(() => state.tags.filter((tag) => tag.kind === "topic"), [state.tags]);
@@ -217,9 +245,18 @@ function App() {
   }, [toast]);
 
   const confirmDiscardIfDirty = useCallback(() => {
-    if (!isPaperDirty || !preferences.confirmBeforeDiscardDraft) return true;
-    return window.confirm("当前文献详情有尚未保存的更改，确定放弃这些更改并切换吗？");
-  }, [isPaperDirty, preferences.confirmBeforeDiscardDraft]);
+    if (!isPaperDirty || preferences.autoStashDrafts) return true;
+    const confirmed = window.confirm("当前文献详情有尚未保存的更改，确定放弃这些更改并切换吗？");
+    if (confirmed && selectedPaper) {
+      setStashedDrafts((current) => {
+        if (!current[selectedPaper.id]) return current;
+        const next = { ...current };
+        delete next[selectedPaper.id];
+        return next;
+      });
+    }
+    return confirmed;
+  }, [isPaperDirty, preferences.autoStashDrafts, selectedPaper]);
 
   const selectPaper = useCallback((paperId: string) => {
     if (paperId === selectedPaper?.id) return;
@@ -245,6 +282,27 @@ function App() {
     });
     savePreferences(next);
   }, [chooseSort]);
+
+  const [resolvedTheme, setResolvedTheme] = useState<"light" | "dark">(() => resolveTheme(preferences.theme));
+
+  useEffect(() => {
+    const apply = () => {
+      const next = resolveTheme(preferences.theme);
+      document.documentElement.dataset.theme = next;
+      setResolvedTheme(next);
+    };
+    apply();
+    if (preferences.theme !== "system" || !window.matchMedia) return;
+    const media = window.matchMedia("(prefers-color-scheme: dark)");
+    const listener = () => apply();
+    media.addEventListener("change", listener);
+    return () => media.removeEventListener("change", listener);
+  }, [preferences.theme]);
+
+  const toggleQuickTheme = useCallback(() => {
+    const nextTheme = resolvedTheme === "dark" ? "light" : "dark";
+    updatePreferences({ ...preferences, theme: nextTheme });
+  }, [resolvedTheme, preferences, updatePreferences]);
 
   useEffect(() => {
     load().catch((error) => showToast(error.message, "error"));
@@ -289,8 +347,8 @@ function App() {
     return () => window.clearInterval(timer);
   }, [state.papers, load]);
 
-  const dialogLockRef = useRef({ showConfig, tagSubmitting, paperRemoving });
-  dialogLockRef.current = { showConfig, tagSubmitting, paperRemoving };
+  const dialogLockRef = useRef({ showConfig, tagSubmitting, paperRemoving, attachmentRemoving });
+  dialogLockRef.current = { showConfig, tagSubmitting, paperRemoving, attachmentRemoving };
 
   useEffect(() => {
     function closeOnEscape(event: KeyboardEvent) {
@@ -300,6 +358,7 @@ function App() {
       setPaperContextMenu(null);
       if (!locks.tagSubmitting) setAddTagDialog(null);
       if (!locks.paperRemoving) setRemovePaperDialog(null);
+      if (!locks.attachmentRemoving) setRemoveAttachmentDialog(null);
       setFileConflict(null);
     }
     function closeOnOutsideClick(event: MouseEvent) {
@@ -315,20 +374,12 @@ function App() {
     };
   }, []);
 
-  const applyPaper = useCallback((nextPaper: Paper, { syncDraft = true }: { syncDraft?: boolean } = {}) => {
+  const applyPaper = useCallback((nextPaper: Paper) => {
     setState((current) => ({
       ...current,
       papers: current.papers.map((paper) => (paper.id === nextPaper.id ? nextPaper : paper))
     }));
     setSelectedId(nextPaper.id);
-    if (syncDraft) {
-      setDraftPaper((current) => {
-        if (!current || current.id !== nextPaper.id) {
-          return nextPaper;
-        }
-        return mergeServerMetaIntoDraft(current, nextPaper);
-      });
-    }
   }, []);
 
   const savePaper = useCallback(async (paper: Paper) => {
@@ -347,8 +398,13 @@ function App() {
           journal_name: paper.journal_name
         })
       });
-      setDraftPaper(nextPaper);
-      applyPaper(nextPaper, { syncDraft: false });
+      setStashedDrafts((current) => {
+        if (!current[nextPaper.id]) return current;
+        const next = { ...current };
+        delete next[nextPaper.id];
+        return next;
+      });
+      applyPaper(nextPaper);
       showToast("文献信息已保存", "success");
       await load();
     } catch (error) {
@@ -360,6 +416,7 @@ function App() {
     showConfig,
     addTagDialog,
     removePaperDialog,
+    removeAttachmentDialog,
     fileConflict,
     draftPaper,
     filteredPapers,
@@ -372,6 +429,7 @@ function App() {
     showConfig,
     addTagDialog,
     removePaperDialog,
+    removeAttachmentDialog,
     fileConflict,
     draftPaper,
     filteredPapers,
@@ -395,7 +453,7 @@ function App() {
         return;
       }
 
-      if (ctx.showConfig || ctx.addTagDialog || ctx.removePaperDialog || ctx.fileConflict) return;
+      if (ctx.showConfig || ctx.addTagDialog || ctx.removePaperDialog || ctx.removeAttachmentDialog || ctx.fileConflict) return;
       if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
       const target = event.target;
       if (target instanceof HTMLElement && ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName)) return;
@@ -491,6 +549,28 @@ function App() {
     }
   }, [showToast]);
 
+  const updateLibraryImportMode = useCallback(async (importMode: LibraryImportMode) => {
+    if (librarySaving || state.library.import_mode === importMode) return;
+    setLibrarySaving(true);
+    try {
+      const updated = await api<LibraryInfo>("/api/library", {
+        method: "PUT",
+        body: JSON.stringify({ import_mode: importMode })
+      });
+      setState((current) => ({ ...current, library: updated }));
+      showToast(
+        importMode === "copy"
+          ? "已设为复制入库：原位置文件将保留副本。"
+          : "已设为剪切入库：文件将直接移入文件库。",
+        "success"
+      );
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : "保存入库方式失败", "error");
+    } finally {
+      setLibrarySaving(false);
+    }
+  }, [librarySaving, state.library.import_mode, showToast]);
+
   const migrateLibrary = useCallback(async () => {
     if (libraryMigrating) return;
     setLibraryMigrating(true);
@@ -568,17 +648,48 @@ function App() {
     }
   }, [showToast]);
 
-  const removeAttachment = useCallback(async (paper: Paper, attachment: PaperAttachment) => {
-    const confirmed = window.confirm(`只移除补充文件关联，不会删除本地文件。\n\n${attachment.file_name}`);
-    if (!confirmed) return;
+  const relinkAttachment = useCallback(async (paper: Paper, attachment: PaperAttachment) => {
     try {
-      const nextPaper = await api<Paper>(`/api/papers/${paper.id}/attachments/${attachment.id}`, { method: "DELETE" });
+      const nextPaper = await api<Paper>(`/api/papers/${paper.id}/attachments/${attachment.id}/relink`, {
+        method: "POST"
+      });
       applyPaper(nextPaper);
-      showToast("补充文件关联已移除", "success");
+      showToast("补充文件已重新链接", "success");
     } catch (error) {
-      showToast(error instanceof Error ? error.message : "移除补充文件失败", "error");
+      if (showConflictIfNeeded(error)) return;
+      showToast(error instanceof Error ? error.message : "重新链接补充文件失败", "error");
     }
   }, [applyPaper, showToast]);
+
+  const openRemoveAttachment = useCallback((paper: Paper, attachment: PaperAttachment) => {
+    setPaperContextMenu(null);
+    setRemoveAttachmentError(null);
+    setRemoveAttachmentDialog({ paper, attachment, deleteLocalFiles: false });
+  }, []);
+
+  async function confirmRemoveAttachment() {
+    if (!removeAttachmentDialog || attachmentRemoving) return;
+    const { paper, attachment, deleteLocalFiles } = removeAttachmentDialog;
+    setAttachmentRemoving(true);
+    setRemoveAttachmentError(null);
+    try {
+      const suffix = deleteLocalFiles ? "?delete_local_files=true" : "";
+      const nextPaper = await api<Paper>(
+        `/api/papers/${paper.id}/attachments/${attachment.id}${suffix}`,
+        { method: "DELETE" }
+      );
+      setRemoveAttachmentDialog(null);
+      applyPaper(nextPaper);
+      showToast(
+        deleteLocalFiles ? "补充文件关联已移除，本地副本已移入回收站" : "补充文件关联已移除，本地文件已保留",
+        "success"
+      );
+    } catch (error) {
+      setRemoveAttachmentError(error instanceof Error ? error.message : "移除补充文件失败");
+    } finally {
+      setAttachmentRemoving(false);
+    }
+  }
 
   const reprocess = useCallback(async (paper: Paper) => {
     try {
@@ -608,6 +719,12 @@ function App() {
         { method: "DELETE" }
       );
       setRemovePaperDialog(null);
+      setStashedDrafts((current) => {
+        if (!current[paper.id]) return current;
+        const next = { ...current };
+        delete next[paper.id];
+        return next;
+      });
       if (deleteLocalFiles) {
         const missing = result.missing_files.length ? `，${result.missing_files.length} 个文件原本缺失` : "";
         showToast(`文献已移除，${result.moved_files.length} 个文件已移入回收站${missing}`, "success");
@@ -630,11 +747,16 @@ function App() {
         `/api/papers/${paper.id}/lookup-partition`,
         { method: "POST", body: JSON.stringify({ journal_name: paper.journal_name }) }
       );
+      setStashedDrafts((current) => {
+        const entry = current[result.paper.id];
+        if (!entry) return current;
+        const merged = mergeDraftWithServer(entry.draft, entry.base, result.paper);
+        const next = { ...current };
+        if (merged.dirty) next[result.paper.id] = { draft: merged.draft, base: merged.base };
+        else delete next[result.paper.id];
+        return next;
+      });
       applyPaper(result.paper);
-      setDraftPaper((current) => (current && current.id === paper.id ? {
-        ...mergeServerMetaIntoDraft(current, result.paper),
-        journal_name: current.journal_name || result.journal_name
-      } : current));
       showToast(
         result.matched ? "期刊分区已更新，候选标签已放入待确认区" : `未匹配到分区${result.journal_name ? `：${result.journal_name}` : "，也未识别到期刊名"}`,
         result.matched ? "success" : "info"
@@ -676,8 +798,17 @@ function App() {
     setAiBusy(`translate:${paper.id}`);
     try {
       const nextPaper = await api<Paper>(`/api/papers/${paper.id}/translate-title`, { method: "POST" });
+      setStashedDrafts((current) => {
+        const entry = current[nextPaper.id];
+        if (!entry) return current;
+        const updatedDraft = { ...entry.draft, title_zh: nextPaper.title_zh };
+        const updatedBase = { ...entry.base, title_zh: nextPaper.title_zh };
+        const next = { ...current };
+        if (isPaperDraftEqual(updatedDraft, updatedBase)) delete next[nextPaper.id];
+        else next[nextPaper.id] = { draft: updatedDraft, base: updatedBase };
+        return next;
+      });
       applyPaper(nextPaper);
-      setDraftPaper((current) => (current && current.id === nextPaper.id ? { ...current, title_zh: nextPaper.title_zh } : nextPaper));
       showToast("标题翻译已生成", "success");
     } catch (error) {
       showToast(error instanceof Error ? error.message : "标题翻译失败", "error");
@@ -691,8 +822,17 @@ function App() {
     setAiBusy(`abstract:${paper.id}`);
     try {
       const nextPaper = await api<Paper>(`/api/papers/${paper.id}/generate-abstract`, { method: "POST" });
+      setStashedDrafts((current) => {
+        const entry = current[nextPaper.id];
+        if (!entry) return current;
+        const updatedDraft = { ...entry.draft, abstract: nextPaper.abstract };
+        const updatedBase = { ...entry.base, abstract: nextPaper.abstract };
+        const next = { ...current };
+        if (isPaperDraftEqual(updatedDraft, updatedBase)) delete next[nextPaper.id];
+        else next[nextPaper.id] = { draft: updatedDraft, base: updatedBase };
+        return next;
+      });
       applyPaper(nextPaper);
-      setDraftPaper((current) => (current && current.id === nextPaper.id ? { ...current, abstract: nextPaper.abstract } : nextPaper));
       showToast("摘要已生成", "success");
     } catch (error) {
       showToast(error instanceof Error ? error.message : "摘要生成失败", "error");
@@ -749,13 +889,67 @@ function App() {
     }
   }, [activeTag, selectedTagIds, sortOrder, load, showToast]);
 
+  const mergeTagFromSettings = useCallback(async (sourceTag: TagItem, targetTagId: string) => {
+    const target = topicTags.find((item) => item.id === targetTagId);
+    const targetName = target?.name ?? "目标标签";
+    const confirmed = window.confirm(
+      `确定将「${sourceTag.name}」合并到「${targetName}」？\n\n原标签的文献关联会自动迁移到目标标签，原名称和别名也会并入目标标签别名。`
+    );
+    if (!confirmed) return null;
+    try {
+      const result = await api<{ status: string; merged_tag_id: string; target: TagItem }>(
+        `/api/tags/${sourceTag.id}/merge`,
+        {
+          method: "POST",
+          body: JSON.stringify({ target_tag_id: targetTagId })
+        }
+      );
+      const nextActiveTag = activeTag === sourceTag.id ? targetTagId : activeTag;
+      if (activeTag === sourceTag.id) setActiveTag(targetTagId);
+      const nextTagIds = Array.from(
+        new Set(selectedTagIds.map((tagId) => (tagId === sourceTag.id ? targetTagId : tagId)))
+      );
+      setSelectedTagIds(nextTagIds);
+      showToast(`已将「${sourceTag.name}」合并到「${result.target.name}」`, "success");
+      await load(nextActiveTag, sortOrder, nextTagIds);
+      return result.target;
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : "合并标签失败", "error");
+      return null;
+    }
+  }, [topicTags, activeTag, selectedTagIds, sortOrder, load, showToast]);
+
+  const pruneUnusedTagsFromSettings = useCallback(async () => {
+    try {
+      const result = await api<{ status: string; removed_count: number; removed_ids: string[] }>(
+        "/api/tags/prune-unused",
+        { method: "POST" }
+      );
+      if (result.removed_count === 0) {
+        showToast("当前没有未使用的空标签", "info");
+        return 0;
+      }
+      const removedSet = new Set(result.removed_ids);
+      const nextActiveTag = removedSet.has(activeTag) ? "" : activeTag;
+      if (removedSet.has(activeTag)) setActiveTag("");
+      const nextTagIds = selectedTagIds.filter((tagId) => !removedSet.has(tagId));
+      setSelectedTagIds(nextTagIds);
+      showToast(`已清理 ${result.removed_count} 个未使用的空标签`, "success");
+      await load(nextActiveTag, sortOrder, nextTagIds);
+      return result.removed_count;
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : "清理空标签失败", "error");
+      return 0;
+    }
+  }, [activeTag, selectedTagIds, sortOrder, load, showToast]);
+
   const openPaperContextMenu = useCallback((event: React.MouseEvent, paper: Paper) => {
     event.preventDefault();
     selectPaper(paper.id);
     setPaperContextMenu({
       paper,
-      x: Math.max(8, Math.min(event.clientX, window.innerWidth - 192)),
-      y: Math.max(8, Math.min(event.clientY, window.innerHeight - 96))
+      x: Math.max(8, Math.min(event.clientX, window.innerWidth - 196)),
+      y: Math.max(8, Math.min(event.clientY, window.innerHeight - 250))
     });
   }, [selectPaper]);
 
@@ -834,6 +1028,20 @@ function App() {
     }
   }, [applyPaper, load, showToast]);
 
+  const handleAliasSuggestion = useCallback(async (suggestion: TagSuggestion, targetTagId: string) => {
+    try {
+      const next = await api<Paper>(`/api/suggestions/${suggestion.id}/alias-to`, {
+        method: "POST",
+        body: JSON.stringify({ target_tag_id: targetTagId })
+      });
+      applyPaper(next);
+      showToast("已将建议设为别名并关联到当前文献", "success");
+      await load();
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : "并入已有标签失败", "error");
+    }
+  }, [applyPaper, load, showToast]);
+
   const handlePartitionSuggestion = useCallback(async (suggestion: PartitionSuggestion, action: "approve" | "reject") => {
     try {
       const next = await api<Paper>(`/api/partition-suggestions/${suggestion.id}/${action}`, { method: "POST" });
@@ -894,7 +1102,13 @@ function App() {
   }, [load, showToast]);
 
   const handleDiscardDraft = useCallback(() => {
-    setDraftPaper(selectedPaper);
+    if (!selectedPaper) return;
+    setStashedDrafts((current) => {
+      if (!current[selectedPaper.id]) return current;
+      const next = { ...current };
+      delete next[selectedPaper.id];
+      return next;
+    });
   }, [selectedPaper]);
 
   const handleOpenModelSettings = useCallback(() => {
@@ -922,6 +1136,15 @@ function App() {
           >
             <span className={`model-status-light${activeProfileName ? " is-active" : ""}`} />
             <span>{activeProfileName ? activeProfileName : "未配置模型"}</span>
+          </button>
+          <button
+            type="button"
+            className="ghost-button theme-toggle-button"
+            onClick={toggleQuickTheme}
+            title={resolvedTheme === "dark" ? "切换为浅色模式" : "切换为深色模式"}
+            aria-label={resolvedTheme === "dark" ? "切换为浅色模式" : "切换为深色模式"}
+          >
+            {resolvedTheme === "dark" ? <Sun size={16} /> : <Moon size={16} />}
           </button>
           <button
             type="button"
@@ -973,7 +1196,7 @@ function App() {
           hasActiveFilter={Boolean(activeTag || selectedTagIds.length > 0 || query.trim())}
           hasActiveModel={Boolean(activeProfileName)}
           compactDensity={preferences.compactListDensity}
-          dirtyPaperId={isPaperDirty && draftPaper ? draftPaper.id : null}
+          dirtyPaperIds={dirtyPaperIds}
           onSelectPaper={selectPaper}
           onOpenPaper={openPaper}
           onContextMenu={openPaperContextMenu}
@@ -985,11 +1208,15 @@ function App() {
           paper={draftPaper}
           dirty={isPaperDirty}
           tags={topicTags}
+          libraryImportMode={state.library.import_mode}
           aiBusy={aiBusy}
-          onChange={setDraftPaper}
+          onChange={handleDraftChange}
           onSave={savePaper}
           onDiscardDraft={handleDiscardDraft}
           onOpenPaper={openPaper}
+          onOpenDoi={openDoi}
+          onReprocess={reprocess}
+          onDelete={openRemovePaper}
           onTranslateTitle={translateTitle}
           onGenerateAbstract={generateAbstract}
           onLookupPartition={lookupPartition}
@@ -998,26 +1225,34 @@ function App() {
           onSelectAttachments={selectAttachments}
           onOpenAttachment={openAttachment}
           onOpenAttachmentFolder={openAttachmentFolder}
-          onRemoveAttachment={removeAttachment}
+          onRelinkAttachment={relinkAttachment}
+          onRequestRemoveAttachment={openRemoveAttachment}
           onSetTag={setPaperTags}
           onSuggestion={handleSuggestion}
+          onAliasSuggestion={handleAliasSuggestion}
           onPartitionSuggestion={handlePartitionSuggestion}
           recentTagAction={recentTagPick && draftPaper && recentTagPick.paperId === draftPaper.id ? recentTagPick : null}
-        />
-
-        <DetailActionRail
-          paper={draftPaper}
-          dirty={isPaperDirty}
-          onSave={savePaper}
-          onOpenDoi={openDoi}
-          onOpenFolder={openFolder}
-          onDelete={openRemovePaper}
-          onReprocess={reprocess}
         />
       </main>
 
       <Dialogs
         paperContextMenu={paperContextMenu}
+        onOpenPaper={(paper) => {
+          setPaperContextMenu(null);
+          void openPaper(paper);
+        }}
+        onOpenFolder={(paper) => {
+          setPaperContextMenu(null);
+          void openFolder(paper);
+        }}
+        onSelectAttachments={(paper) => {
+          setPaperContextMenu(null);
+          void selectAttachments(paper);
+        }}
+        onReprocessPaper={(paper) => {
+          setPaperContextMenu(null);
+          void reprocess(paper);
+        }}
         onOpenAddTagDialog={openAddTagDialog}
         onOpenRemovePaper={openRemovePaper}
         addTagDialog={addTagDialog}
@@ -1030,6 +1265,12 @@ function App() {
         onChangeRemovePaperDialog={setRemovePaperDialog}
         onClearRemovePaperError={() => setRemovePaperError(null)}
         onConfirmRemovePaper={removePaper}
+        removeAttachmentDialog={removeAttachmentDialog}
+        attachmentRemoving={attachmentRemoving}
+        removeAttachmentError={removeAttachmentError}
+        onChangeRemoveAttachmentDialog={setRemoveAttachmentDialog}
+        onClearRemoveAttachmentError={() => setRemoveAttachmentError(null)}
+        onConfirmRemoveAttachment={confirmRemoveAttachment}
         fileConflict={fileConflict}
         onCloseFileConflict={() => setFileConflict(null)}
         onOpenConflictFolder={openConflictFolder}
@@ -1048,6 +1289,8 @@ function App() {
         topicTags={topicTags}
         onCreateTag={createTagFromSettings}
         onUpdateTag={updateTagFromSettings}
+        onMergeTag={mergeTagFromSettings}
+        onPruneUnusedTags={pruneUnusedTagsFromSettings}
         onRemoveTag={removeTagFromSettings}
         partitionBatchScope={partitionBatchScope}
         onChangePartitionBatchScope={setPartitionBatchScope}
@@ -1055,7 +1298,10 @@ function App() {
         onLookupAllPartitions={lookupAllPartitions}
         onCancelPartitionLookup={cancelPartitionLookup}
         libraryPath={state.library.path}
+        libraryImportMode={state.library.import_mode}
+        librarySaving={librarySaving}
         libraryMigrating={libraryMigrating}
+        onChangeLibraryImportMode={updateLibraryImportMode}
         onOpenLibraryFolder={openLibraryFolder}
         onMigrateLibrary={migrateLibrary}
         onNotice={showToast}

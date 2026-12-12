@@ -4,6 +4,7 @@ import {
   FileText,
   FolderInput,
   FolderOpen,
+  GitMerge,
   Plus,
   RefreshCw,
   Save,
@@ -15,6 +16,7 @@ import {
   X
 } from "lucide-react";
 import type {
+  LibraryImportMode,
   ModelConfigState,
   PartitionBatchScope,
   PartitionBatchStatus,
@@ -40,6 +42,8 @@ type SettingsModalProps = {
   topicTags: TagItem[];
   onCreateTag: (name: string, aliases: string[]) => Promise<boolean>;
   onUpdateTag: (tagId: string, name: string, aliases: string[], description: string) => Promise<TagItem | null>;
+  onMergeTag: (sourceTag: TagItem, targetTagId: string) => Promise<TagItem | null>;
+  onPruneUnusedTags: () => Promise<number>;
   onRemoveTag: (tag: TagItem) => Promise<boolean>;
   partitionBatchScope: PartitionBatchScope;
   onChangePartitionBatchScope: (scope: PartitionBatchScope) => void;
@@ -47,7 +51,10 @@ type SettingsModalProps = {
   onLookupAllPartitions: () => void;
   onCancelPartitionLookup: () => void;
   libraryPath: string;
+  libraryImportMode: LibraryImportMode;
+  librarySaving: boolean;
   libraryMigrating: boolean;
+  onChangeLibraryImportMode: (mode: LibraryImportMode) => void;
   onOpenLibraryFolder: () => void;
   onMigrateLibrary: () => void;
   onNotice: (message: string, type?: Toast["type"]) => void;
@@ -92,6 +99,8 @@ export function SettingsModal({
   topicTags,
   onCreateTag,
   onUpdateTag,
+  onMergeTag,
+  onPruneUnusedTags,
   onRemoveTag,
   partitionBatchScope,
   onChangePartitionBatchScope,
@@ -99,7 +108,10 @@ export function SettingsModal({
   onLookupAllPartitions,
   onCancelPartitionLookup,
   libraryPath,
+  libraryImportMode,
+  librarySaving,
   libraryMigrating,
+  onChangeLibraryImportMode,
   onOpenLibraryFolder,
   onMigrateLibrary,
   onNotice
@@ -109,8 +121,10 @@ export function SettingsModal({
   const [newTagName, setNewTagName] = useState("");
   const [newTagAliases, setNewTagAliases] = useState("");
   const [settingsTagQuery, setSettingsTagQuery] = useState("");
+  const [settingsTagSort, setSettingsTagSort] = useState<"usage" | "name">("usage");
   const [editingTag, setEditingTag] = useState<TagItem | null>(null);
   const [tagDraft, setTagDraft] = useState({ name: "", aliases: "", description: "" });
+  const [mergeTargetId, setMergeTargetId] = useState("");
   const wasOpen = useRef(false);
 
   useEffect(() => {
@@ -131,9 +145,22 @@ export function SettingsModal({
     });
   }, [open, settingsTab]);
 
-  const visibleSettingsTags = useMemo(
-    () => topicTags.filter((tag) => tagMatchesQuery(tag, settingsTagQuery)),
-    [topicTags, settingsTagQuery]
+  const visibleSettingsTags = useMemo(() => {
+    const filtered = topicTags.filter((tag) => tagMatchesQuery(tag, settingsTagQuery));
+    if (settingsTagSort === "name") {
+      return [...filtered].sort((a, b) => a.name.localeCompare(b.name));
+    }
+    return filtered;
+  }, [topicTags, settingsTagQuery, settingsTagSort]);
+
+  const unusedTagCount = useMemo(
+    () => topicTags.filter((tag) => tag.use_count === 0).length,
+    [topicTags]
+  );
+
+  const mergeTargets = useMemo(
+    () => topicTags.filter((tag) => editingTag && tag.id !== editingTag.id),
+    [topicTags, editingTag]
   );
 
   function resetDrafts() {
@@ -142,6 +169,7 @@ export function SettingsModal({
     setNewTagAliases("");
     setEditingTag(null);
     setTagDraft({ name: "", aliases: "", description: "" });
+    setMergeTargetId("");
   }
 
   function requestClose() {
@@ -189,6 +217,7 @@ export function SettingsModal({
 
   function openTagEditor(tag: TagItem) {
     setEditingTag(tag);
+    setMergeTargetId("");
     setTagDraft({
       name: tag.name,
       aliases: tag.aliases.join("；"),
@@ -214,10 +243,27 @@ export function SettingsModal({
     }
   }
 
+  async function handleMergeTag() {
+    if (!editingTag || !mergeTargetId) return;
+    const mergedTarget = await onMergeTag(editingTag, mergeTargetId);
+    if (mergedTarget) {
+      openTagEditor(mergedTarget);
+    }
+  }
+
   async function handleRemoveTag(tag: TagItem) {
     const removed = await onRemoveTag(tag);
     if (removed) {
       setEditingTag(null);
+      setMergeTargetId("");
+    }
+  }
+
+  async function handlePruneUnused() {
+    const removedCount = await onPruneUnusedTags();
+    if (removedCount > 0 && editingTag && editingTag.use_count === 0) {
+      setEditingTag(null);
+      setMergeTargetId("");
     }
   }
 
@@ -315,6 +361,41 @@ export function SettingsModal({
             {visitedTabs.has("general") && (
               <div className="settings-tab-panel apple-settings-groups" hidden={settingsTab !== "general"}>
                 <div className="apple-group">
+                  <div className="apple-group-title">外观主题</div>
+                  <div className="apple-group-card">
+                    <div className="apple-setting-row">
+                      <div className="apple-setting-copy">
+                        <strong>界面色彩模式</strong>
+                        <span>切换浅色、深色或跟随系统外观，保护长时间阅读时的视觉舒适度。</span>
+                      </div>
+                      <div className="segmented-control" role="radiogroup" aria-label="界面色彩模式">
+                        <button
+                          type="button"
+                          className={preferences.theme === "light" ? "segmented-item active" : "segmented-item"}
+                          onClick={() => onUpdatePreferences({ ...preferences, theme: "light" })}
+                        >
+                          浅色
+                        </button>
+                        <button
+                          type="button"
+                          className={preferences.theme === "dark" ? "segmented-item active" : "segmented-item"}
+                          onClick={() => onUpdatePreferences({ ...preferences, theme: "dark" })}
+                        >
+                          深色
+                        </button>
+                        <button
+                          type="button"
+                          className={preferences.theme === "system" ? "segmented-item active" : "segmented-item"}
+                          onClick={() => onUpdatePreferences({ ...preferences, theme: "system" })}
+                        >
+                          跟随系统
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="apple-group">
                   <div className="apple-group-title">列表与阅读体验</div>
                   <div className="apple-group-card">
                     <div className="apple-setting-row">
@@ -375,16 +456,16 @@ export function SettingsModal({
                   <div className="apple-group-card">
                     <label className="apple-setting-row interactive">
                       <div className="apple-setting-copy">
-                        <strong>切换文献前确认未保存修改</strong>
-                        <span>在右侧详情页有未保存改动时，切换其他文献前弹出提示；后台轮询不会覆盖当前草稿。</span>
+                        <strong>切换文献时自动暂存未保存修改</strong>
+                        <span>开启后切换其他文献或筛选标签时自动保留当前草稿，并在列表中显示圆点提示；关闭则切换前弹窗确认是否放弃修改。</span>
                       </div>
                       <input
                         type="checkbox"
                         className="apple-switch"
-                        checked={preferences.confirmBeforeDiscardDraft}
+                        checked={preferences.autoStashDrafts}
                         onChange={(event) => onUpdatePreferences({
                           ...preferences,
-                          confirmBeforeDiscardDraft: event.target.checked
+                          autoStashDrafts: event.target.checked
                         })}
                       />
                     </label>
@@ -440,6 +521,20 @@ export function SettingsModal({
                         onChange={(event) => setSettingsTagQuery(event.target.value)}
                         placeholder="检索标签、别名或说明"
                       />
+                    </div>
+                    <div className="settings-tag-toolbar">
+                      <button
+                        type="button"
+                        className="tag-sort-link"
+                        onClick={() => setSettingsTagSort((mode) => (mode === "usage" ? "name" : "usage"))}
+                      >
+                        排序：{settingsTagSort === "usage" ? "使用次数" : "名称 A–Z"}
+                      </button>
+                      {unusedTagCount > 0 && (
+                        <button type="button" className="sidebar-clear-link" onClick={() => void handlePruneUnused()}>
+                          清理空标签 ({unusedTagCount})
+                        </button>
+                      )}
                     </div>
                     <div className="settings-tag-list">
                       {visibleSettingsTags.map((tag) => (
@@ -498,6 +593,34 @@ export function SettingsModal({
                             保存标签
                           </button>
                         </div>
+                        {mergeTargets.length > 0 && (
+                          <div className="tag-merge-box">
+                            <span className="tag-merge-label">合并到已有标签</span>
+                            <div className="tag-merge-row">
+                              <select
+                                value={mergeTargetId}
+                                onChange={(event) => setMergeTargetId(event.target.value)}
+                                aria-label="选择合并目标标签"
+                              >
+                                <option value="">选择目标标签…</option>
+                                {mergeTargets.map((target) => (
+                                  <option key={target.id} value={target.id}>
+                                    {target.name} ({target.use_count})
+                                  </option>
+                                ))}
+                              </select>
+                              <button
+                                type="button"
+                                className="ghost-button"
+                                disabled={!mergeTargetId}
+                                onClick={() => void handleMergeTag()}
+                              >
+                                <GitMerge size={14} />
+                                合并并归入别名
+                              </button>
+                            </div>
+                          </div>
+                        )}
                       </div>
                     ) : (
                       <div className="settings-tag-empty">
@@ -619,6 +742,40 @@ export function SettingsModal({
 
             {visitedTabs.has("library") && (
               <div className="settings-tab-panel apple-settings-groups" hidden={settingsTab !== "library"}>
+                <div className="apple-group">
+                  <div className="apple-group-title">入库策略</div>
+                  <div className="apple-group-card">
+                    <div className="apple-setting-row">
+                      <div className="apple-setting-copy">
+                        <strong>入库方式</strong>
+                        <span>
+                          {libraryImportMode === "copy"
+                            ? "复制入库：导入主 PDF 与添加补充文件时，在文件库中保存按标题重命名的副本，原位置文件保持不变。"
+                            : "剪切入库（默认）：导入主 PDF 与添加补充文件时，将原文件移入文件库并按标题重命名，原位置不再保留。"}
+                        </span>
+                      </div>
+                      <div className="segmented-control" role="radiogroup" aria-label="入库方式">
+                        <button
+                          type="button"
+                          className={libraryImportMode === "move" ? "segmented-item active" : "segmented-item"}
+                          disabled={librarySaving}
+                          onClick={() => onChangeLibraryImportMode("move")}
+                        >
+                          剪切入库
+                        </button>
+                        <button
+                          type="button"
+                          className={libraryImportMode === "copy" ? "segmented-item active" : "segmented-item"}
+                          disabled={librarySaving}
+                          onClick={() => onChangeLibraryImportMode("copy")}
+                        >
+                          复制入库
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
                 <div className="apple-group">
                   <div className="apple-group-title">本地文献目录</div>
                   <div className="apple-group-card">

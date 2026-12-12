@@ -1,8 +1,12 @@
-import { Tag, Trash2, X } from "lucide-react";
-import type { AddTagDialog, FileConflict, Paper, PaperContextMenu, RemovePaperDialog } from "../types";
+import { BookOpen, FilePlus2, FolderOpen, RefreshCw, Tag, Trash2, X } from "lucide-react";
+import type { AddTagDialog, FileConflict, Paper, PaperContextMenu, RemoveAttachmentDialog, RemovePaperDialog } from "../types";
 
 type DialogsProps = {
   paperContextMenu: PaperContextMenu | null;
+  onOpenPaper: (paper: Paper) => void;
+  onOpenFolder: (paper: Paper) => void;
+  onSelectAttachments: (paper: Paper) => void;
+  onReprocessPaper: (paper: Paper) => void;
   onOpenAddTagDialog: (paper: Paper) => void;
   onOpenRemovePaper: (paper: Paper) => void;
   addTagDialog: AddTagDialog | null;
@@ -15,6 +19,12 @@ type DialogsProps = {
   onChangeRemovePaperDialog: (dialog: RemovePaperDialog | null) => void;
   onClearRemovePaperError: () => void;
   onConfirmRemovePaper: () => void;
+  removeAttachmentDialog: RemoveAttachmentDialog | null;
+  attachmentRemoving: boolean;
+  removeAttachmentError: string | null;
+  onChangeRemoveAttachmentDialog: (dialog: RemoveAttachmentDialog | null) => void;
+  onClearRemoveAttachmentError: () => void;
+  onConfirmRemoveAttachment: () => void;
   fileConflict: FileConflict | null;
   onCloseFileConflict: () => void;
   onOpenConflictFolder: (conflict: FileConflict) => void;
@@ -23,6 +33,10 @@ type DialogsProps = {
 
 export function Dialogs({
   paperContextMenu,
+  onOpenPaper,
+  onOpenFolder,
+  onSelectAttachments,
+  onReprocessPaper,
   onOpenAddTagDialog,
   onOpenRemovePaper,
   addTagDialog,
@@ -35,6 +49,12 @@ export function Dialogs({
   onChangeRemovePaperDialog,
   onClearRemovePaperError,
   onConfirmRemovePaper,
+  removeAttachmentDialog,
+  attachmentRemoving,
+  removeAttachmentError,
+  onChangeRemoveAttachmentDialog,
+  onClearRemoveAttachmentError,
+  onConfirmRemoveAttachment,
   fileConflict,
   onCloseFileConflict,
   onOpenConflictFolder,
@@ -49,8 +69,29 @@ export function Dialogs({
           style={{ left: paperContextMenu.x, top: paperContextMenu.y }}
           onContextMenu={(event) => event.preventDefault()}
         >
+          <button
+            role="menuitem"
+            disabled={!paperContextMenu.paper.exists}
+            onClick={() => onOpenPaper(paperContextMenu.paper)}
+          >
+            <BookOpen size={14} />阅读 PDF
+          </button>
+          <button
+            role="menuitem"
+            disabled={!paperContextMenu.paper.exists}
+            onClick={() => onOpenFolder(paperContextMenu.paper)}
+          >
+            <FolderOpen size={14} />打开文件夹
+          </button>
+          <button role="menuitem" onClick={() => onSelectAttachments(paperContextMenu.paper)}>
+            <FilePlus2 size={14} />添加补充文件
+          </button>
+          <button role="menuitem" onClick={() => onReprocessPaper(paperContextMenu.paper)}>
+            <RefreshCw size={14} />重新提取
+          </button>
+          <div className="context-menu-divider" />
           <button role="menuitem" onClick={() => onOpenAddTagDialog(paperContextMenu.paper)}>
-            <Tag size={14} />添加标签
+            <Tag size={14} />新建并添加标签
           </button>
           <button role="menuitem" className="danger" onClick={() => onOpenRemovePaper(paperContextMenu.paper)}>
             <Trash2 size={14} />移除文献
@@ -157,6 +198,55 @@ export function Dialogs({
               </button>
               <button className="danger-button" onClick={onConfirmRemovePaper} disabled={paperRemoving}>
                 {removePaperDialog.deleteLocalFiles ? "移除并移入回收站" : "移除文献"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {removeAttachmentDialog && (
+        <div
+          className="modal-backdrop"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget && !attachmentRemoving) onChangeRemoveAttachmentDialog(null);
+          }}
+        >
+          <div className="modal paper-dialog" role="dialog" aria-modal="true" aria-labelledby="remove-attachment-title">
+            <div className="modal-title">
+              <h2 id="remove-attachment-title">移除补充文件</h2>
+              <button
+                className="ghost-button modal-close-button"
+                onClick={() => onChangeRemoveAttachmentDialog(null)}
+                disabled={attachmentRemoving}
+                aria-label="关闭"
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <p className="paper-dialog-subject">{removeAttachmentDialog.attachment.file_name}</p>
+            <p className="paper-dialog-help">
+              属于文献：{removeAttachmentDialog.paper.title || removeAttachmentDialog.paper.file_name}。
+              {!removeAttachmentDialog.deleteLocalFiles && "仅解除关联，本地文件将保留。"}
+            </p>
+            {removeAttachmentError && <div className="warning" role="alert">{removeAttachmentError}</div>}
+            <label className="paper-delete-option">
+              <input
+                type="checkbox"
+                checked={removeAttachmentDialog.deleteLocalFiles}
+                disabled={attachmentRemoving}
+                onChange={(event) => {
+                  onChangeRemoveAttachmentDialog({ ...removeAttachmentDialog, deleteLocalFiles: event.target.checked });
+                  onClearRemoveAttachmentError();
+                }}
+              />
+              同时将文献库中的该本地补充文件移入回收站
+            </label>
+            <div className="paper-dialog-actions">
+              <button autoFocus className="ghost-button" onClick={() => onChangeRemoveAttachmentDialog(null)} disabled={attachmentRemoving}>
+                取消
+              </button>
+              <button className="danger-button" onClick={onConfirmRemoveAttachment} disabled={attachmentRemoving}>
+                {removeAttachmentDialog.deleteLocalFiles ? "移除并移入回收站" : "仅移除关联"}
               </button>
             </div>
           </div>

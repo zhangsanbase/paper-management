@@ -60,6 +60,7 @@ def build_ai_prompt(file_name: str, first_page_text: str, tags: list[dict[str, A
         {
             "id": tag["id"],
             "name": tag["name"],
+            "aliases": tag.get("aliases") or [],
             "description": tag["description"],
             "use_count": tag["use_count"],
         }
@@ -69,8 +70,8 @@ def build_ai_prompt(file_name: str, first_page_text: str, tags: list[dict[str, A
         "你是科研文献管理器的信息抽取模块。必须只返回合法 JSON，不要输出 Markdown。"
         "标签只描述论文研究对象、研究方向或核心问题，不描述常规表征、测试、仪器或实验技术。"
         "XPS、SEM、TEM、XRD、Raman、FTIR、CV、EIS 等默认不是主题标签，除非论文主题本身就是这些方法。"
-        "已有标签中的 name 是唯一可用于匹配的正式标签名。"
-        "优先从已有英文标签中选择并返回真实 existing_tag_ids，只有标题和摘要证明已有标签无法覆盖研究主题时，才建议新增标签。"
+        "已有标签中的 name 是正式标签名；请结合 aliases（同义词/缩写/中英文别名）与 description 语义匹配，优先返回真实的 existing_tag_ids。"
+        "只有标题和摘要证明已有标签及其别名均无法覆盖研究主题时，才建议新增标签。"
         "new_tag_suggestions.name 必须使用简洁英文研究主题标签，不允许输出中文标签名。"
         "同时生成简洁准确的中文题名 title_zh，以及一段基于首页摘要或可识别信息的中文摘要 abstract。"
         "title_zh 和 abstract 不要编造首页中没有的信息，信息不足时返回 null。"

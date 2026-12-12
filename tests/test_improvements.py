@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 
 import fitz
@@ -156,3 +157,215 @@ def test_call_ai_retries_transient_503_status(monkeypatch: pytest.MonkeyPatch) -
     )
     assert calls == 2
     assert result == {"title": "Recovered"}
+
+
+def test_library_import_mode_defaults_to_move_and_persists_copy(client: TestClient, tmp_path: Path) -> None:
+    initial = client.get("/api/library")
+    assert initial.status_code == 200
+    assert initial.json()["import_mode"] == "move"
+
+    updated = client.put("/api/library", json={"import_mode": "copy"})
+    assert updated.status_code == 200
+    assert updated.json()["import_mode"] == "copy"
+    assert client.get("/api/state").json()["library"]["import_mode"] == "copy"
+
+    invalid = client.put("/api/library", json={"import_mode": "invalid"})
+    assert invalid.status_code == 422
+
+
+def test_copy_import_mode_keeps_original_files_on_rename_relink_attachment_and_migrate(
+    client: TestClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert client.put("/api/library", json={"import_mode": "copy"}).status_code == 200
+
+    # 1. rename_pdf_to_title keeps external original, then moves if already in library_files
+    external_pdf = tmp_path / "downloads" / "raw.pdf"
+    external_pdf.parent.mkdir(parents=True)
+    external_pdf.write_bytes(b"%PDF-1.4 raw")
+    paper_id, _ = app_module.upsert_paper(str(external_pdf))
+    with app_module.connect() as conn:
+        renamed_path = app_module.rename_pdf_to_title(conn, paper_id, "Copied Paper")
+    library_pdf = tmp_path / "library_files" / "Copied Paper.pdf"
+    assert renamed_path == str(library_pdf)
+    assert external_pdf.exists()
+    assert library_pdf.exists()
+
+    with app_module.connect() as conn:
+        renamed_again = app_module.rename_pdf_to_title(conn, paper_id, "Renamed Inside Library")
+    library_pdf_2 = tmp_path / "library_files" / "Renamed Inside Library.pdf"
+    assert renamed_again == str(library_pdf_2)
+    assert not library_pdf.exists()
+    assert library_pdf_2.exists()
+
+    # 2. relink-file in copy mode keeps newly selected source file
+    relink_src = tmp_path / "downloads" / "relink.pdf"
+    relink_src.write_bytes(b"%PDF-1.4 relink")
+    monkeypatch.setattr(app_module, "choose_pdf_files", lambda: [str(relink_src)])
+    relink_resp = client.post(f"/api/papers/{paper_id}/relink-file")
+    assert relink_resp.status_code == 200
+    assert relink_src.exists()
+
+    # 3. attachments/select in copy mode keeps original supplement
+    client.patch(f"/api/papers/{paper_id}", json={"title": "Renamed Inside Library"})
+    supp_src = tmp_path / "downloads" / "supp.xlsx"
+    supp_src.write_bytes(b"xlsx")
+    monkeypatch.setattr(app_module, "choose_attachment_files", lambda: [str(supp_src)])
+    supp_resp = client.post(f"/api/papers/{paper_id}/attachments/select")
+    assert supp_resp.status_code == 200
+    assert supp_src.exists()
+    assert (tmp_path / "library_files" / "Renamed Inside Library_sp.xlsx").exists()
+
+    # 4. migrate in copy mode keeps external source file
+    ext_migrate = tmp_path / "downloads" / "legacy.pdf"
+    ext_migrate.write_bytes(b"%PDF-1.4 legacy")
+    with app_module.connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO papers (
+              id, file_path, file_name, file_size, modified_at, imported_at,
+              title, status, updated_at
+            ) VALUES ('p-migrate', ?, 'legacy.pdf', 15, '2026', '2026', 'Migrated Copy', 'ready', '2026')
+            """,
+            (str(ext_migrate),),
+        )
+    migrate_resp = client.post("/api/library/migrate")
+    assert migrate_resp.status_code == 200
+    assert migrate_resp.json()["migrated"] == 1
+    assert ext_migrate.exists()
+    assert (tmp_path / "library_files" / "Migrated Copy.pdf").exists()
+
+
+def test_attachment_relink_and_optional_local_delete(
+    client: TestClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pdf_path = tmp_path / "library_files" / "Attachment Test.pdf"
+    pdf_path.parent.mkdir(parents=True, exist_ok=True)
+    pdf_path.write_bytes(b"%PDF-1.4 main")
+    paper_id, _ = app_module.upsert_paper(str(pdf_path))
+    client.patch(f"/api/papers/{paper_id}", json={"title": "Attachment Test"})
+
+    supp_1 = tmp_path / "downloads" / "data_v1.xlsx"
+    supp_1.parent.mkdir(parents=True, exist_ok=True)
+    supp_1.write_bytes(b"v1-bytes")
+    monkeypatch.setattr(app_module, "choose_attachment_files", lambda: [str(supp_1)])
+    select_resp = client.post(f"/api/papers/{paper_id}/attachments/select")
+    assert select_resp.status_code == 200
+    attachments = select_resp.json()["attachments"]
+    assert len(attachments) == 1
+    attachment_id = attachments[0]["id"]
+    assert attachments[0]["file_size"] == len(b"v1-bytes")
+
+    # Relink attachment replaces stored path in-place on conflict resolution or direct transfer
+    supp_2 = tmp_path / "downloads" / "data_v2.csv"
+    supp_2.write_bytes(b"a,b,c")
+    monkeypatch.setattr(app_module, "choose_attachment_files", lambda: [str(supp_2)])
+    relink_resp = client.post(f"/api/papers/{paper_id}/attachments/{attachment_id}/relink")
+    assert relink_resp.status_code == 200
+    relinked = relink_resp.json()["attachments"]
+    assert len(relinked) == 1
+    assert relinked[0]["id"] == attachment_id
+    assert relinked[0]["file_name"] == "Attachment Test_sp.csv"
+    assert relinked[0]["file_size"] == len(b"a,b,c")
+    relinked_path = Path(relinked[0]["file_path"])
+    assert relinked_path.exists()
+
+    # Delete with delete_local_files=true moves library file to trash
+    trashed: list[str] = []
+    monkeypatch.setattr(app_module, "send2trash", lambda p: trashed.append(p))
+    del_resp = client.delete(
+        f"/api/papers/{paper_id}/attachments/{attachment_id}",
+        params={"delete_local_files": "true"},
+    )
+    assert del_resp.status_code == 200
+    assert del_resp.json()["attachments"] == []
+    assert trashed == [str(relinked_path)]
+
+
+def test_ai_prompt_includes_aliases_and_tag_governance_apis(
+    client: TestClient,
+    tmp_path: Path,
+) -> None:
+    # 1. AI prompt includes aliases field
+    t1 = client.post(
+        "/api/tags",
+        json={"name": "Solid-state electrolyte", "aliases": ["SSE", "固态电解质"]},
+    ).json()
+    t2 = client.post(
+        "/api/tags",
+        json={"name": "All-solid battery", "aliases": ["ASSB"]},
+    ).json()
+    t_unused = client.post("/api/tags", json={"name": "Unused Tag"}).json()
+
+    with app_module.connect() as conn:
+        topic_tags = app_module.get_topic_tags(conn)
+    messages = app_module.build_ai_prompt("demo.pdf", "sample text", topic_tags)
+    user_payload = json.loads(messages[1]["content"])
+    by_name = {item["name"]: item for item in user_payload["existing_tags"]}
+    assert set(by_name["Solid-state electrolyte"]["aliases"]) >= {"SSE", "固态电解质"}
+
+    # 2. update_tag normalizes aliases and rejects duplicate name/alias conflicts (409)
+    dup_resp = client.put(
+        f"/api/tags/{t2['id']}",
+        json={"name": "SSE", "aliases": [], "description": ""},
+    )
+    assert dup_resp.status_code == 409
+
+    # 3. Merge tag moves paper links, merges aliases, and recounts usage
+    pdf_path = tmp_path / "library_files" / "Tag Merge.pdf"
+    pdf_path.parent.mkdir(parents=True, exist_ok=True)
+    pdf_path.write_bytes(b"%PDF-1.4 merge")
+    paper_id, _ = app_module.upsert_paper(str(pdf_path))
+    assert client.post(f"/api/papers/{paper_id}/tags", json={"tag_ids": [t2["id"]]}).status_code == 200
+
+    merge_resp = client.post(f"/api/tags/{t2['id']}/merge", json={"target_tag_id": t1["id"]})
+    assert merge_resp.status_code == 200
+    merged = merge_resp.json()["target"]
+    assert merged["id"] == t1["id"]
+    assert merged["use_count"] == 1
+    assert set(merged["aliases"]) >= {"SSE", "固态电解质", "All-solid battery", "ASSB"}
+
+    # 4. Prune unused removes t_unused but keeps used tags
+    prune_resp = client.post("/api/tags/prune-unused")
+    assert prune_resp.status_code == 200
+    assert t_unused["id"] in prune_resp.json()["removed_ids"]
+    remaining_ids = {t["id"] for t in client.get("/api/state").json()["tags"]}
+    assert t1["id"] in remaining_ids
+    assert t2["id"] not in remaining_ids
+    assert t_unused["id"] not in remaining_ids
+
+    # 5. Alias suggestion into existing tag + 5-tag limit guard
+    with app_module.connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO tag_suggestions (id, paper_id, name, reason, status, created_at)
+            VALUES ('s_alias', ?, 'Garnet LLZO', 'AI suggested synonym', 'pending', '2026')
+            """,
+            (paper_id,),
+        )
+    alias_resp = client.post("/api/suggestions/s_alias/alias-to", json={"target_tag_id": t1["id"]})
+    assert alias_resp.status_code == 200
+    state_tags = {t["id"]: t for t in client.get("/api/state").json()["tags"]}
+    assert "Garnet LLZO" in state_tags[t1["id"]]["aliases"]
+
+    extra_ids = [
+        client.post("/api/tags", json={"name": f"Extra Topic {idx}"}).json()["id"]
+        for idx in range(4)
+    ]
+    assert client.post(
+        f"/api/papers/{paper_id}/tags",
+        json={"tag_ids": [t1["id"], *extra_ids]},
+    ).status_code == 200
+    with app_module.connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO tag_suggestions (id, paper_id, name, reason, status, created_at)
+            VALUES ('s_over', ?, 'Sixth Topic', 'Would exceed 5', 'pending', '2026')
+            """,
+            (paper_id,),
+        )
+    over_resp = client.post("/api/suggestions/s_over/approve")
+    assert over_resp.status_code == 400

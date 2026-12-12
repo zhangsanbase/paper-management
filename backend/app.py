@@ -507,6 +507,28 @@ def library_target_for_attachment(source: Path, title: str | None) -> Path:
     )
 
 
+def library_settings_path() -> Path:
+    return PDF_VIEWER_CONFIG_PATH.with_name("library_settings.json")
+
+
+def read_library_import_mode() -> file_library.ImportMode:
+    return file_library.read_import_mode(library_settings_path())
+
+
+def write_library_import_mode(mode: file_library.ImportMode) -> file_library.ImportMode:
+    return file_library.save_import_mode(library_settings_path(), mode)
+
+
+def transfer_file_to_target(
+    source: Path,
+    target: Path,
+    *,
+    mode: file_library.ImportMode | None = None,
+) -> Path:
+    effective_mode = mode or ("move" if is_in_library_dir(source) else read_library_import_mode())
+    return file_library.transfer_file_to_target(source, target, mode=effective_mode)
+
+
 def move_file_to_target(source: Path, target: Path) -> Path:
     return file_library.move_file_to_target(source, target)
 
@@ -592,24 +614,46 @@ def rename_pdf_to_title(conn: sqlite3.Connection, paper_id: str, title: str | No
         raise RuntimeError(f"目标文件已存在：{target}")
     if path_in_library(conn, target, exclude_paper_id=paper_id):
         raise RuntimeError(f"目标文件已在文献管理器中存在：{target}")
-    target = move_file_to_target(source, target)
+    target = transfer_file_to_target(source, target)
     if _same_path(source, target):
         return None
     update_paper_file_path(conn, paper_id, target)
     return str(target)
 
 
-def find_similar_tag(conn: sqlite3.Connection, name: str, kind: str | None = None) -> str | None:
+def find_similar_tag(
+    conn: sqlite3.Connection,
+    name: str,
+    kind: str | None = None,
+    *,
+    exclude_tag_id: str | None = None,
+) -> str | None:
     normalized = normalize_label(name)
+    if not normalized:
+        return None
     if kind:
         rows = conn.execute("SELECT id, name, aliases_json FROM tags WHERE kind = ?", (kind,)).fetchall()
     else:
         rows = conn.execute("SELECT id, name, aliases_json FROM tags").fetchall()
     for row in rows:
+        if exclude_tag_id and str(row["id"]) == exclude_tag_id:
+            continue
         values = [row["name"], *loads_json(row["aliases_json"], [])]
         if any(normalize_label(value) == normalized for value in values):
             return str(row["id"])
     return None
+
+
+def topic_tag_count_for_paper(conn: sqlite3.Connection, paper_id: str) -> int:
+    row = conn.execute(
+        """
+        SELECT COUNT(*) FROM paper_tags pt
+        JOIN tags t ON t.id = pt.tag_id
+        WHERE pt.paper_id = ? AND t.kind = 'topic'
+        """,
+        (paper_id,),
+    ).fetchone()
+    return int(row[0]) if row else 0
 
 
 def recount_tag_usage(conn: sqlite3.Connection, tag_ids: list[str] | set[str] | None = None) -> None:
@@ -733,7 +777,10 @@ def open_local_directory(path: Path) -> None:
 
 
 def library_status() -> dict[str, str]:
-    return {"path": str(ensure_library_dir())}
+    return {
+        "path": str(ensure_library_dir()),
+        "import_mode": read_library_import_mode(),
+    }
 
 
 def migrate_files_to_library(conn: sqlite3.Connection) -> dict[str, Any]:
@@ -780,7 +827,7 @@ def migrate_files_to_library(conn: sqlite3.Connection) -> dict[str, Any]:
             )
             return {"status": "conflict", "conflict": conflict}
         try:
-            target = move_file_to_target(source, target)
+            target = transfer_file_to_target(source, target)
             update_paper_file_path(conn, paper["id"], target)
             stats["migrated"] += 1
         except OSError:
@@ -811,7 +858,7 @@ def migrate_files_to_library(conn: sqlite3.Connection) -> dict[str, Any]:
             )
             return {"status": "conflict", "conflict": conflict}
         try:
-            target = move_file_to_target(source, target)
+            target = transfer_file_to_target(source, target)
             update_attachment_file_path(conn, attachment["id"], target)
             stats["migrated"] += 1
         except OSError:

@@ -3,19 +3,23 @@ import {
   AlignLeft,
   BookOpen,
   Check,
+  ExternalLink,
   FilePlus2,
   FolderOpen,
+  GitMerge,
   Languages,
   Link,
   Loader2,
+  Paperclip,
   RefreshCw,
+  RotateCcw,
   Save,
   Search,
   Trash2,
   X
 } from "lucide-react";
-import type { Paper, PaperAttachment, PartitionSuggestion, TagItem, TagSuggestion } from "../types";
-import { splitTextList, statusText, tagMatchesQuery } from "../utils";
+import type { LibraryImportMode, Paper, PaperAttachment, PartitionSuggestion, TagItem, TagSuggestion } from "../types";
+import { attachmentExtension, formatFileSize, splitTextList, statusText, tagMatchesQuery } from "../utils";
 
 function AutoTextarea({
   value,
@@ -52,11 +56,15 @@ type DetailProps = {
   paper: Paper | null;
   dirty: boolean;
   tags: TagItem[];
+  libraryImportMode: LibraryImportMode;
   aiBusy: string | null;
   onChange: (paper: Paper) => void;
   onSave: (paper: Paper) => void;
   onDiscardDraft: () => void;
   onOpenPaper: (paper: Paper) => void;
+  onOpenDoi: (paper: Paper) => void;
+  onReprocess: (paper: Paper) => void;
+  onDelete: (paper: Paper) => void;
   onTranslateTitle: (paper: Paper) => void;
   onGenerateAbstract: (paper: Paper) => void;
   onLookupPartition: (paper: Paper) => void;
@@ -65,9 +73,11 @@ type DetailProps = {
   onSelectAttachments: (paper: Paper) => void;
   onOpenAttachment: (paper: Paper, attachment: PaperAttachment) => void;
   onOpenAttachmentFolder: (paper: Paper, attachment: PaperAttachment) => void;
-  onRemoveAttachment: (paper: Paper, attachment: PaperAttachment) => void;
+  onRelinkAttachment: (paper: Paper, attachment: PaperAttachment) => void;
+  onRequestRemoveAttachment: (paper: Paper, attachment: PaperAttachment) => void;
   onSetTag: (paper: Paper, tagId: string) => void;
   onSuggestion: (suggestion: TagSuggestion, action: "approve" | "reject") => void;
+  onAliasSuggestion: (suggestion: TagSuggestion, targetTagId: string) => void;
   onPartitionSuggestion: (suggestion: PartitionSuggestion, action: "approve" | "reject") => void;
   recentTagAction: { paperId: string; tagId: string; mode: "select" | "unselect" } | null;
 };
@@ -76,11 +86,15 @@ export const DetailPane = memo(function DetailPane({
   paper,
   dirty,
   tags,
+  libraryImportMode,
   aiBusy,
   onChange,
   onSave,
   onDiscardDraft,
   onOpenPaper,
+  onOpenDoi,
+  onReprocess,
+  onDelete,
   onTranslateTitle,
   onGenerateAbstract,
   onLookupPartition,
@@ -89,16 +103,21 @@ export const DetailPane = memo(function DetailPane({
   onSelectAttachments,
   onOpenAttachment,
   onOpenAttachmentFolder,
-  onRemoveAttachment,
+  onRelinkAttachment,
+  onRequestRemoveAttachment,
   onSetTag,
   onSuggestion,
+  onAliasSuggestion,
   onPartitionSuggestion,
   recentTagAction
 }: DetailProps) {
   const [detailTagQuery, setDetailTagQuery] = useState("");
+  const [aliasPicker, setAliasPicker] = useState<{ suggestionId: string; targetTagId: string } | null>(null);
+  const filesSectionRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     setDetailTagQuery("");
+    setAliasPicker(null);
   }, [paper?.id]);
 
   if (!paper) {
@@ -139,6 +158,10 @@ export const DetailPane = memo(function DetailPane({
     });
   const isIncomplete = paper.tag_suggestions.length > 0 || paper.partition_suggestions.length > 0;
 
+  function jumpToFiles() {
+    filesSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+
   return (
     <aside className="detail-pane" aria-label="文献详情">
       <div className="detail-header">
@@ -146,20 +169,35 @@ export const DetailPane = memo(function DetailPane({
           <span className={`status-pill compact ${isIncomplete ? "incomplete" : paper.status}`}>
             {isIncomplete ? "未完成" : statusText(paper.status)}
           </span>
-          {dirty && <span className="dirty-pill">有未保存更改</span>}
+          {attachments.length > 0 && (
+            <button
+              type="button"
+              className="detail-jump-pill"
+              onClick={jumpToFiles}
+              title="定位到文件与补充材料"
+            >
+              <Paperclip size={11} />
+              <span>补充 {attachments.length}</span>
+            </button>
+          )}
+          {dirty && <span className="dirty-pill">未保存</span>}
         </div>
         <div className="detail-header-actions">
           {dirty && (
-            <>
-              <button type="button" className="inline-action" onClick={onDiscardDraft} title="放弃当前未保存修改">
-                还原
-              </button>
-              <button type="button" className="inline-action accent" onClick={() => onSave(paper)} title="保存 (Ctrl+S)">
-                <Save size={13} />
-                保存
-              </button>
-            </>
+            <button type="button" className="inline-action" onClick={onDiscardDraft} title="放弃当前未保存修改">
+              <RotateCcw size={13} />
+              还原
+            </button>
           )}
+          <button
+            type="button"
+            className={`inline-action${dirty ? " accent" : ""}`}
+            onClick={() => onSave(paper)}
+            title="保存当前文献信息 (Ctrl+S)"
+          >
+            <Save size={13} />
+            保存
+          </button>
           <button
             type="button"
             className="inline-action"
@@ -168,7 +206,35 @@ export const DetailPane = memo(function DetailPane({
             title="使用 PDF 阅读器打开"
           >
             <BookOpen size={13} />
-            阅读 PDF
+            阅读
+          </button>
+          <button
+            type="button"
+            className="inline-action"
+            onClick={() => onOpenDoi(paper)}
+            disabled={!paper.doi_url}
+            title={paper.doi_url ? "打开 DOI 链接" : "暂无 DOI"}
+          >
+            <ExternalLink size={13} />
+            DOI
+          </button>
+          <button
+            type="button"
+            className="icon-mini-button"
+            onClick={() => onReprocess(paper)}
+            title="重新提取首页信息和主题标签"
+            aria-label="重新提取首页信息和主题标签"
+          >
+            <RefreshCw size={13} />
+          </button>
+          <button
+            type="button"
+            className="icon-mini-button danger"
+            onClick={() => onDelete(paper)}
+            title="移除文献"
+            aria-label="移除文献"
+          >
+            <Trash2 size={13} />
           </button>
         </div>
       </div>
@@ -251,6 +317,175 @@ export const DetailPane = memo(function DetailPane({
           </div>
         </div>
 
+        <section ref={filesSectionRef} id="paper-files-section" className="inspector-card detail-section-card file-meta">
+          <div className="section-title-row">
+            <div className="section-title-meta">
+              <h3>文件与补充材料</h3>
+              <span className="file-mode-hint" title="可在设置 → 文件库与存储中更改">
+                {libraryImportMode === "copy" ? "复制入库" : "剪切入库"}
+              </span>
+            </div>
+            <button type="button" className="inline-action" onClick={() => onSelectAttachments(paper)} title="添加补充文件">
+              <FilePlus2 size={13} />
+              添加补充文件
+            </button>
+          </div>
+          <div className="file-list">
+            <div className={paper.exists ? "file-row" : "file-row missing"}>
+              <span className="file-badge is-main">主 PDF</span>
+              <div className="file-main">
+                <button
+                  type="button"
+                  className="file-name-link"
+                  onClick={() => onOpenPaper(paper)}
+                  disabled={!paper.exists}
+                  title={paper.exists ? "点击用 PDF 阅读器打开" : "文件缺失"}
+                >
+                  {paper.file_name}
+                </button>
+                <div className="file-submeta">
+                  <span className="file-status">{paper.exists ? "可用" : "缺失"}</span>
+                  {paper.exists && paper.file_size != null && <span>{formatFileSize(paper.file_size)}</span>}
+                </div>
+              </div>
+              <div className="file-actions">
+                <button type="button" onClick={() => onRelinkFile(paper)} title="重新链接本地 PDF" aria-label="重新链接本地 PDF">
+                  <Link size={14} />
+                </button>
+                <button type="button" onClick={() => onOpenFolder(paper)} disabled={!paper.exists} title="打开所在文件夹" aria-label="打开所在文件夹">
+                  <FolderOpen size={14} />
+                </button>
+              </div>
+            </div>
+
+            {attachments.map((attachment) => (
+              <div className={attachment.exists ? "file-row" : "file-row missing"} key={attachment.id}>
+                <span className="file-badge">{attachmentExtension(attachment.file_name)}</span>
+                <div className="file-main">
+                  <button
+                    type="button"
+                    className="file-name-link"
+                    onClick={() => onOpenAttachment(paper, attachment)}
+                    disabled={!attachment.exists}
+                    title={attachment.exists ? "点击打开补充文件" : "文件缺失，可点击右侧链接图标重新指定"}
+                  >
+                    {attachment.file_name}
+                  </button>
+                  <div className="file-submeta">
+                    <span className="file-status">{attachment.exists ? "补充材料" : "文件缺失"}</span>
+                    {attachment.exists && attachment.file_size != null && <span>{formatFileSize(attachment.file_size)}</span>}
+                  </div>
+                </div>
+                <div className="file-actions">
+                  <button type="button" onClick={() => onOpenAttachment(paper, attachment)} disabled={!attachment.exists} title="打开补充文件" aria-label="打开补充文件">
+                    <ExternalLink size={14} />
+                  </button>
+                  <button type="button" onClick={() => onRelinkAttachment(paper, attachment)} title="重新链接补充文件" aria-label="重新链接补充文件">
+                    <Link size={14} />
+                  </button>
+                  <button type="button" onClick={() => onOpenAttachmentFolder(paper, attachment)} disabled={!attachment.exists} title="打开所在文件夹" aria-label="打开所在文件夹">
+                    <FolderOpen size={14} />
+                  </button>
+                  <button type="button" className="danger" onClick={() => onRequestRemoveAttachment(paper, attachment)} title="移除补充文件" aria-label="移除补充文件">
+                    <X size={14} />
+                  </button>
+                </div>
+              </div>
+            ))}
+            {attachments.length === 0 && <p className="muted file-empty">暂无补充文件关联，可添加 SI、数据表或压缩包，将自动随主文献策略归档。</p>}
+          </div>
+        </section>
+
+        <section className="inspector-card detail-section-card">
+          <h3>待确认建议</h3>
+          {paper.tag_suggestions.length === 0 && paper.partition_suggestions.length === 0 ? (
+            <p className="muted">暂无待确认建议。</p>
+          ) : (
+            <div className="suggestion-stack">
+              {paper.tag_suggestions.map((suggestion) => {
+                const pickingAlias = aliasPicker?.suggestionId === suggestion.id;
+                return (
+                  <div className="suggestion-card" key={`tag:${suggestion.id}`}>
+                    <div className="suggestion">
+                      <div>
+                        <b>{suggestion.name}</b>
+                        <p>{suggestion.reason || "AI 未给出理由"}</p>
+                      </div>
+                      <div className="suggestion-actions">
+                        <button type="button" onClick={() => onSuggestion(suggestion, "approve")} title="确认并新建正式标签">
+                          <Check size={15} />
+                        </button>
+                        {tags.length > 0 && (
+                          <button
+                            type="button"
+                            className={pickingAlias ? "active" : ""}
+                            onClick={() => setAliasPicker(
+                              pickingAlias
+                                ? null
+                                : { suggestionId: suggestion.id, targetTagId: tags[0]?.id ?? "" }
+                            )}
+                            title="并入已有标签（设为别名）"
+                          >
+                            <GitMerge size={14} />
+                          </button>
+                        )}
+                        <button type="button" onClick={() => onSuggestion(suggestion, "reject")} title="拒绝">
+                          <X size={15} />
+                        </button>
+                      </div>
+                    </div>
+                    {pickingAlias && aliasPicker && (
+                      <div className="suggestion-alias-row">
+                        <select
+                          value={aliasPicker.targetTagId}
+                          onChange={(event) => setAliasPicker({
+                            suggestionId: suggestion.id,
+                            targetTagId: event.target.value
+                          })}
+                          aria-label="选择要并入的已有标签"
+                        >
+                          {tags.map((tag) => (
+                            <option key={tag.id} value={tag.id}>
+                              {tag.name}
+                            </option>
+                          ))}
+                        </select>
+                        <button
+                          type="button"
+                          className="inline-action accent"
+                          disabled={!aliasPicker.targetTagId}
+                          onClick={() => {
+                            onAliasSuggestion(suggestion, aliasPicker.targetTagId);
+                            setAliasPicker(null);
+                          }}
+                        >
+                          设为别名并关联
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+              {paper.partition_suggestions.map((suggestion) => (
+                <div className="suggestion partition-suggestion" key={`partition:${suggestion.id}`}>
+                  <div>
+                    <b>{suggestion.name}</b>
+                    <p>{suggestion.reason}</p>
+                  </div>
+                  <div className="suggestion-actions">
+                    <button type="button" onClick={() => onPartitionSuggestion(suggestion, "approve")} title="确认并显示">
+                      <Check size={15} />
+                    </button>
+                    <button type="button" onClick={() => onPartitionSuggestion(suggestion, "reject")} title="忽略">
+                      <X size={15} />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+
         <section className="inspector-card detail-section-card">
           <h3>主题标签</h3>
           <div className="tag-search detail-tag-search">
@@ -300,172 +535,7 @@ export const DetailPane = memo(function DetailPane({
             )}
           </div>
         </section>
-
-        <section className="inspector-card detail-section-card">
-          <h3>待确认建议</h3>
-          {paper.tag_suggestions.length === 0 && paper.partition_suggestions.length === 0 ? (
-            <p className="muted">暂无待确认建议。</p>
-          ) : (
-            <div className="suggestion-stack">
-              {paper.tag_suggestions.map((suggestion) => (
-                <div className="suggestion" key={`tag:${suggestion.id}`}>
-                  <div>
-                    <b>{suggestion.name}</b>
-                    <p>{suggestion.reason || "AI 未给出理由"}</p>
-                  </div>
-                  <div className="suggestion-actions">
-                    <button type="button" onClick={() => onSuggestion(suggestion, "approve")} title="确认">
-                      <Check size={15} />
-                    </button>
-                    <button type="button" onClick={() => onSuggestion(suggestion, "reject")} title="拒绝">
-                      <X size={15} />
-                    </button>
-                  </div>
-                </div>
-              ))}
-              {paper.partition_suggestions.map((suggestion) => (
-                <div className="suggestion partition-suggestion" key={`partition:${suggestion.id}`}>
-                  <div>
-                    <b>{suggestion.name}</b>
-                    <p>{suggestion.reason}</p>
-                  </div>
-                  <div className="suggestion-actions">
-                    <button type="button" onClick={() => onPartitionSuggestion(suggestion, "approve")} title="确认并显示">
-                      <Check size={15} />
-                    </button>
-                    <button type="button" onClick={() => onPartitionSuggestion(suggestion, "reject")} title="忽略">
-                      <X size={15} />
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </section>
-
-        <section className="inspector-card detail-section-card file-meta">
-          <div className="section-title-row">
-            <h3>文件与补充材料</h3>
-            <button type="button" className="icon-mini-button" onClick={() => onSelectAttachments(paper)} title="添加补充文件" aria-label="添加补充文件">
-              <FilePlus2 size={14} />
-            </button>
-          </div>
-          <div className="file-list">
-            <div className={paper.exists ? "file-row" : "file-row missing"}>
-              <div className="file-type">主 PDF</div>
-              <div className="file-main">
-                <b>{paper.file_name}</b>
-                {!paper.exists && <p className="muted">文件缺失</p>}
-              </div>
-              <div className="file-status">{paper.exists ? "可用" : "缺失"}</div>
-              <div className="file-actions">
-                <button type="button" onClick={() => onRelinkFile(paper)} title="重新链接本地 PDF" aria-label="重新链接本地 PDF">
-                  <Link size={14} />
-                </button>
-                <button type="button" onClick={() => onOpenFolder(paper)} disabled={!paper.exists} title="打开所在文件夹" aria-label="打开所在文件夹">
-                  <FolderOpen size={14} />
-                </button>
-              </div>
-            </div>
-
-            {attachments.map((attachment) => (
-              <div className={attachment.exists ? "file-row" : "file-row missing"} key={attachment.id}>
-                <div className="file-type">补充文件</div>
-                <div className="file-main">
-                  <b>{attachment.file_name}</b>
-                  {!attachment.exists && <p className="muted">文件缺失</p>}
-                </div>
-                <div className="file-status">{attachment.exists ? "可用" : "缺失"}</div>
-                <div className="file-actions">
-                  <button type="button" onClick={() => onOpenAttachment(paper, attachment)} disabled={!attachment.exists} title="打开补充文件" aria-label="打开补充文件">
-                    <Link size={14} />
-                  </button>
-                  <button type="button" onClick={() => onOpenAttachmentFolder(paper, attachment)} disabled={!attachment.exists} title="打开所在文件夹" aria-label="打开所在文件夹">
-                    <FolderOpen size={14} />
-                  </button>
-                  <button type="button" onClick={() => onRemoveAttachment(paper, attachment)} title="移除关联" aria-label="移除关联">
-                    <X size={14} />
-                  </button>
-                </div>
-              </div>
-            ))}
-            {attachments.length === 0 && <p className="muted file-empty">暂无补充文件关联。</p>}
-          </div>
-        </section>
       </div>
-    </aside>
-  );
-});
-
-type DetailActionRailProps = {
-  paper: Paper | null;
-  dirty?: boolean;
-  onSave: (paper: Paper) => void;
-  onOpenDoi: (paper: Paper) => void;
-  onOpenFolder: (paper: Paper) => void;
-  onDelete: (paper: Paper) => void;
-  onReprocess: (paper: Paper) => void;
-};
-
-export const DetailActionRail = memo(function DetailActionRail({ paper, dirty = false, onSave, onOpenDoi, onOpenFolder, onDelete, onReprocess }: DetailActionRailProps) {
-  const disabled = !paper;
-  return (
-    <aside className="detail-action-rail" aria-label="文献操作">
-      <button
-        type="button"
-        className={`rail-button primary${dirty ? " is-dirty" : ""}`}
-        onClick={() => paper && onSave(paper)}
-        disabled={disabled}
-        title="保存当前文献信息 (Ctrl+S)"
-        aria-label="保存当前文献信息"
-        data-tooltip={dirty ? "保存更改 (⌘S)" : "保存"}
-      >
-        <Save size={16} />
-      </button>
-      <button
-        type="button"
-        className="rail-button"
-        onClick={() => paper && onOpenDoi(paper)}
-        disabled={!paper?.doi_url}
-        title={paper?.doi_url ? "打开 DOI 链接" : "暂无 DOI"}
-        aria-label={paper?.doi_url ? "打开 DOI 链接" : "暂无 DOI"}
-        data-tooltip={paper?.doi_url ? "打开 DOI" : "暂无 DOI"}
-      >
-        <Link size={16} />
-      </button>
-      <button
-        type="button"
-        className="rail-button"
-        onClick={() => paper && onOpenFolder(paper)}
-        disabled={!paper?.exists}
-        title="打开本地 PDF 所在文件夹"
-        aria-label="打开本地 PDF 所在文件夹"
-        data-tooltip="打开文件夹"
-      >
-        <FolderOpen size={16} />
-      </button>
-      <button
-        type="button"
-        className="rail-button"
-        onClick={() => paper && onReprocess(paper)}
-        disabled={disabled}
-        title="重新提取首页信息和主题标签"
-        aria-label="重新提取首页信息和主题标签"
-        data-tooltip="重新提取"
-      >
-        <RefreshCw size={16} />
-      </button>
-      <button
-        type="button"
-        className="rail-button danger"
-        onClick={() => paper && onDelete(paper)}
-        disabled={disabled}
-        title="移除文献"
-        aria-label="移除文献"
-        data-tooltip="移除文献"
-      >
-        <Trash2 size={16} />
-      </button>
     </aside>
   );
 });
